@@ -516,3 +516,35 @@ function Build-C156AccountingXml {
     if([math]::Abs($sum) -gt [decimal]0.005){throw 'C156 unbalanced XML accounting rows.'}
     return ($xml+'</AccEntries>')
 }
+
+# Feature 2H: dormant C159 automatic New Reference validation helper; no posting path enabled.
+function Assert-C159AutomaticNewReference {
+    param($Data,[decimal]$ExpectedAmount)
+    $refs=@($Data.refEntries | Where-Object { $null -ne $_ })
+    if($refs.Count -eq 0) { return }
+    if($refs.Count -ne 1) { throw 'C159 only one automatic New Reference is supported.' }
+    $ref=$refs[0]
+    if([int](Get-C154Setting $ref 'srNo') -ne 1 -or
+       [int](Get-C154Setting $ref 'refType') -ne 1) {
+        throw 'C159 only row 1 / Method 1 (New Reference) is supported.'
+    }
+    $submittedNo=([string](Get-C154Setting $ref 'refNo')).Trim()
+    $draftNo=([string](Get-C154Setting $Data 'vchNo')).Trim()
+    # An offline provisional number may be reassigned by C76, which rewrites
+    # only its automatic New Reference before calling Create-Voucher.
+    # Empty/AUTO are existing C76 auto-placeholder conventions.
+    if($submittedNo -cne $draftNo -and $submittedNo -cne 'AUTO' -and
+       -not [string]::IsNullOrWhiteSpace($submittedNo)) {
+        throw 'C159 a custom or stale New Reference number cannot be overridden.'
+    }
+    $amount=ConvertTo-C154Decimal (Get-C154Setting $ref 'amount') 'New Reference amount'
+    if($amount -ne $ExpectedAmount){
+        throw ('C159 submitted New Reference amount differs from master-driven net: expected ' +
+            $ExpectedAmount.ToString('0.00',[System.Globalization.CultureInfo]::InvariantCulture))
+    }
+    $refDate=([string](Get-C154Setting $ref 'dueDate')).Trim()
+    $voucherDate=([string](Get-C154Setting $Data 'date')).Trim()
+    if($refDate -and $refDate -cne $voucherDate){
+        throw 'C159 custom New Reference due date cannot be overridden.'
+    }
+}
