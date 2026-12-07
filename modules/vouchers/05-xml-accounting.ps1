@@ -470,3 +470,45 @@ function Resolve-C186ExperimentalPostingRule {
         NativeCalculationCode=[int](Get-C154Setting $Master 'I5');
         NativeAdjustCode=[int](Get-C154Setting $Master 'I7')}
 }
+
+# Feature 2F: dormant C156 Sales XML builders; no LIVE/LOCAL posting path enabled.
+function Build-C156SundriesXml {
+    param($Context)
+    if(-not [bool]$Context.NativeWriteAuthorized -or
+       [string]$Context.Profile -cne 'C156_MASTER_DRIVEN_NATIVE_CANDIDATE') {throw 'C156 sundry XML authorization missing.'}
+    $xml='<BillSundries>'; $index=0; $culture=[System.Globalization.CultureInfo]::InvariantCulture
+    foreach($row in @($Context.Plan.Sundries)) {
+        $index++
+        $name=[System.Security.SecurityElement]::Escape([string]$row.Name)
+        $amount=([decimal]$row.Amount).ToString('0.00',$culture)
+        $xml+="<BSDetail><SrNo>$index</SrNo><BSName>$name</BSName><Amt>$amount</Amt>"
+        # C194: emit percentage tags only when there is a genuine, coherent
+        # percentage entry. An amount-only row must stay amount-only in XML.
+        if([bool]$row.EmitPercentFields){
+            $rate=([decimal]$row.Percent).ToString('0.####',$culture)
+            $base=([decimal]$Context.Plan.ItemGross).ToString('0.00',$culture)
+            $xml+="<PercentVal>$rate</PercentVal><PercentOperatedOn>$base</PercentOperatedOn>"
+        }
+        $xml+='</BSDetail>'
+    }
+    return ($xml+'</BillSundries>')
+}
+
+function Build-C156AccountingXml {
+    param($Context,[decimal]$ActualNet)
+    if(-not [bool]$Context.NativeWriteAuthorized -or
+       [string]$Context.Profile -cne 'C156_MASTER_DRIVEN_NATIVE_CANDIDATE' -or
+       [math]::Abs(([decimal]$Context.Plan.Net)-$ActualNet) -gt [decimal]0.005){throw 'C156 ledger context or net mismatch.'}
+    $xml='<AccEntries>'; $sum=[decimal]0; $culture=[System.Globalization.CultureInfo]::InvariantCulture
+    foreach($row in @($Context.Plan.Accounting)) {
+        $code=[int]$row.Code; $amount=[decimal]$row.Amount
+        if(-not $Context.AccountNames.ContainsKey($code) -or $amount -eq 0){throw 'C156 accounting row unresolved.'}
+        $name=[System.Security.SecurityElement]::Escape([string]$Context.AccountNames[$code])
+        $type=if($amount -lt 0){1}else{2}
+        $amt=$amount.ToString('0.00',$culture)
+        $xml+="<AccDetail><AccountName>$name</AccountName><AmountType>$type</AmountType><AmtMainCur>$amt</AmtMainCur></AccDetail>"
+        $sum+=$amount
+    }
+    if([math]::Abs($sum) -gt [decimal]0.005){throw 'C156 unbalanced XML accounting rows.'}
+    return ($xml+'</AccEntries>')
+}
