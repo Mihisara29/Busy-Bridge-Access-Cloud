@@ -39,3 +39,24 @@ logs/
 /cache/stock-status/
 /data/approval_audit/
 /data/push/worker.pid
+
+# BEGIN BusyWeb local-only artifacts (Git cleanup)
+/.env
+/.env.*
+!/.env.example
+/.busyweb-backups/
+/_busyweb-backups/
+/backups/
+/C[0-9]*-source-backup-*/
+/C[0-9]*_ROLLBACK_*/
+/C[0-9]*-review*/
+/C[0-9]*_UI_ROLLBACK_*/
+/C[0-9]*_FRONTEND_ROLLBACK_*/
+/**/*.bak
+/modules-backup-*/
+/backup-*/
+/_c[0-9]*_backup_*/
+/cache/stock-status/
+/data/push/worker.pid
+/data/approval_audit/
+# END BusyWeb local-only artifacts (Git cleanup)
