@@ -417,6 +417,17 @@ function Save-UserPermissions {
                 } catch {}
             }
 
+            # B33/B34 (Production) only exist in some BUSY versions. Write them only if present.
+            $writeCols = @()
+            foreach ($col in $intCols) {
+                if ($col -eq "B33" -or $col -eq "B34") {
+                    $pc = $conn.CreateCommand()
+                    $pc.CommandText = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='MobileUserPreference' AND COLUMN_NAME='$col'"
+                    if (([int]$pc.ExecuteScalar()) -eq 0) { continue }
+                }
+                $writeCols += $col
+            }
+
             $chkCmd = $conn.CreateCommand()
             $chkCmd.CommandText = "SELECT COUNT(*) FROM MobileUserPreference WHERE [Name]=@u"
             $chkCmd.Parameters.AddWithValue("@u", $userName) | Out-Null
@@ -424,16 +435,16 @@ function Save-UserPermissions {
             
             $writeCmd = $conn.CreateCommand()
             if ($exists) {
-                $sets = ($intCols | ForEach-Object { "[$_]=@$_" }) -join ", "
+                $sets = ($writeCols | ForEach-Object { "[$_]=@$_" }) -join ", "
                 $writeCmd.CommandText = "UPDATE MobileUserPreference SET $sets, M1=@M1, M2=@M2 WHERE [Name]=@u"
             } else {
-                $colList = "[Name]," + (($intCols | ForEach-Object { "[$_]" }) -join ",") + ",M1,M2"
-                $valList = "@u,"    + (($intCols | ForEach-Object { "@$_"  }) -join ",") + ",@M1,@M2"
+                $colList = "[Name]," + (($writeCols | ForEach-Object { "[$_]" }) -join ",") + ",M1,M2"
+                $valList = "@u,"    + (($writeCols | ForEach-Object { "@$_"  }) -join ",") + ",@M1,@M2"
                 $writeCmd.CommandText = "INSERT INTO MobileUserPreference ($colList) VALUES ($valList)"
             }
             
             $writeCmd.Parameters.AddWithValue("@u", $userName) | Out-Null
-            foreach ($col in $intCols) {
+            foreach ($col in $writeCols) {
                 $val = if ($null -ne $Data.$col) { [int]$Data.$col } else { 0 }
                 $writeCmd.Parameters.AddWithValue("@$col", $val) | Out-Null
             }
@@ -493,10 +504,15 @@ function Save-UserPermissions {
                 }
             }
 
+            # B33/B34 (Production) only exist in some BUSY versions. Write them only if present.
+            $writeCols = @($intCols | Where-Object {
+                ($_ -ne "B33" -and $_ -ne "B34") -or ($existingCols -contains $_.ToLower())
+            })
+
             $updateAssignments = @()
             $insertFields      = @("[Name]")
             $insertValues      = @("'$safeName'")
-            foreach ($f in $intCols) {
+            foreach ($f in $writeCols) {
                 $val = if ($null -ne $Data.$f) { [int]$Data.$f } else { 0 }
                 $updateAssignments += "$f = $val"
                 $insertFields      += $f
