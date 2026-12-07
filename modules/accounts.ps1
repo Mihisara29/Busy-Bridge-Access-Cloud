@@ -3560,42 +3560,92 @@ ORDER BY MasterType, Name
     }
 }
 
+function Get-C154MasterFingerprint {
+    param($Master)
+    # C161: canonical representation shared by the LIVE master-list API and
+    # server preflight/LOCAL sync. Never hash raw SqlDataReader values in one
+    # path and typed PowerShell values in the other.
+    $fields=@('Code','Name','MasterType','I1','I2','I3','I5','I7','B1','B2','B7','CM1','CM2','CM3','BlockedMaster','DeactiveMaster')
+    $boolFields=@('B1','B2','B7','BlockedMaster','DeactiveMaster')
+    $values=@()
+    foreach($f in $fields) {
+        if ($Master -is [System.Collections.IDictionary]) { $value=$Master[$f] }
+        else { $prop=$Master.PSObject.Properties[$f]; if($null -eq $prop){$value=$null}else{$value=$prop.Value} }
+        if($null -eq $value -or $value -is [System.DBNull]) {
+            if($f -eq 'Name') { $value='' } else { $value=0 }
+        }
+        if($f -eq 'Name') { $normalized=([string]$value).Trim() }
+        elseif($f -in $boolFields) { $normalized=[string]([bool]$value) }
+        else { $normalized=[string]([int]$value) }
+        $values+= $normalized
+    }
+    if([string]::IsNullOrWhiteSpace($values[1]) -or [int]$values[0] -le 0) {
+        throw 'C161 master fingerprint requires a valid fiscal master identity.'
+    }
+    $bytes=[System.Text.Encoding]::UTF8.GetBytes(($values -join [char]31))
+    $sha=[System.Security.Cryptography.SHA256]::Create()
+    try {return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-','')}
+    finally {$sha.Dispose()}
+}
+
 function Get-BillSundries {
-    param(
-        [string]$InstanceId  = "",
-        [string]$CompanyCode = ""
-    )
-
-    $cacheKey = "$InstanceId|$CompanyCode|bill-sundries"
-    $cached = Get-Cache $cacheKey
-    if ($cached) {
-        Write-Host (
-            "  [BILL-SUNDRIES-FAST] cache HIT {0}/{1} rows={2}" -f
-            $InstanceId,
-            $CompanyCode,
-            @($cached.data).Count
-        ) -ForegroundColor DarkCyan
-        return $cached
+    param([string]$InstanceId = '', [string]$CompanyCode = '')
+    # C154: source-of-truth LIVE master catalog. No 300-second cache:
+    # a newly added BUSY master is available on the next fetch.
+    # NOTE: this API is informational. The server MUST query Master1 again
+    # for each LIVE write or LOCAL sync; never trust client metadata.
+    $ctx=$null; $cmd=$null; $reader=$null
+    try {
+        $ctx=Get-BusyCloudFastConfigDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if($null -eq $ctx -or $null -eq $ctx.connection) {throw 'Cannot open the selected fiscal database.'}
+        $cmd=$ctx.connection.CreateCommand(); $cmd.CommandTimeout=15
+        $cmd.CommandText=@'
+SELECT Code, Name, MasterType, I1, I2, I3, I5, I7, B1, B2, B7, CM1, CM2, CM3,
+       BlockedMaster, DeactiveMaster
+FROM Master1 WHERE MasterType=9
+ORDER BY Name, Code
+'@
+        $reader=$cmd.ExecuteReader()
+        $rows=@()
+        while($reader.Read()) {
+            if([bool]$reader['BlockedMaster'] -or [bool]$reader['DeactiveMaster']) {continue}
+            $code=[int]$reader['Code']
+            $name=([string]$reader['Name']).Trim()
+            if($code -le 0 -or [string]::IsNullOrWhiteSpace($name)) {continue}
+            # C161: fingerprint the exact same typed fiscal values as server
+            # preflight. Normalization is deliberately limited to equivalent
+            # SQL representations (ints/bools, NULL-as-zero and name padding).
+            $fpMaster=@{}
+            foreach($field in @('Code','Name','MasterType','I1','I2','I3','I5','I7','B1','B2','B7','CM1','CM2','CM3','BlockedMaster','DeactiveMaster')) {
+                $raw=$reader[$field]
+                if($raw -is [System.DBNull]) {$raw=0}
+                if($field -eq 'Name') {$fpMaster[$field]=([string]$raw).Trim()}
+                elseif($field -in @('B1','B2','B7','BlockedMaster','DeactiveMaster')) {$fpMaster[$field]=[bool]$raw}
+                else {$fpMaster[$field]=[int]$raw}
+            }
+            $fingerprint=Get-C154MasterFingerprint -Master $fpMaster
+            $direction='UNKNOWN'
+            if([int]$reader['I1'] -eq 0) {$direction='SUBTRACTIVE'}
+            elseif([int]$reader['I1'] -eq 1) {$direction='ADDITIVE'}
+            $rows+=@{
+                code=$code; masterCode=$code; name=$name;
+                masterFingerprint=$fingerprint; direction=$direction;
+                i1=[int]$reader['I1'];i2=[int]$reader['I2'];i3=[int]$reader['I3'];
+                i5=[int]$reader['I5'];i7=[int]$reader['I7'];
+                b1=[bool]$reader['B1'];b2=[bool]$reader['B2'];b7=[bool]$reader['B7'];
+                cm1=[int]$reader['CM1'];cm2=[int]$reader['CM2'];cm3=[int]$reader['CM3']
+            }
+        }
+        Write-Host ("  [C154-FISCAL-SUNDRIES] {0}/{1} masters={2} db={3} (uncached)" -f $InstanceId,$CompanyCode,@($rows).Count,[string]$ctx.database) -ForegroundColor DarkCyan
+        return @{success=$true;count=@($rows).Count;data=@($rows)}
+    } catch {
+        Write-Host ("  [C154-FISCAL-SUNDRIES FAIL] {0}" -f $_.Exception.Message) -ForegroundColor Red
+        return @{success=$false;error=$_.Exception.Message}
+    } finally {
+        if($reader){try{$reader.Close()}catch{};try{$reader.Dispose()}catch{}}
+        if($cmd){try{$cmd.Dispose()}catch{}}
+        if($ctx -and $ctx.connection){try{$ctx.connection.Close()}catch{};try{$ctx.connection.Dispose()}catch{}}
     }
-
-    $direct = Get-BusyCloudFastSimpleMasterRows `
-        -MasterTypes @(9) `
-        -InstanceId $InstanceId `
-        -CompanyCode $CompanyCode `
-        -LogName "BILL-SUNDRIES"
-
-    if (-not $direct.success) {
-        return @{ success = $false; error = $direct.error }
-    }
-
-    $result = @{
-        success = $true
-        count = @($direct.data).Count
-        data = @($direct.data)
-    }
-
-    Set-Cache $cacheKey $result
-    return $result
 }
 
 function Get-MaterialCenters {
