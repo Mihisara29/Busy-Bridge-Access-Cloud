@@ -358,3 +358,70 @@ function Build-PendingChallansXml {
     return ""
 }
 
+
+# Feature 2D: trusted fiscal master lookup and validation helpers.
+
+function ConvertTo-C154Decimal {
+    param($Value, [string]$Field = 'amount')
+    if ($null -eq $Value -or [string]$Value -eq '') { return [decimal]0 }
+    $text = [string]$Value
+    if ($text -notmatch '^-?\d+(?:\.\d+)?$') { throw "C154 invalid invariant decimal for $Field" }
+    $number = [decimal]0
+    if (-not [decimal]::TryParse($text, [System.Globalization.NumberStyles]::AllowLeadingSign -bor [System.Globalization.NumberStyles]::AllowDecimalPoint, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number)) {
+        throw "C154 decimal out of range for $Field"
+    }
+    return $number
+}
+
+function Get-C154Setting {
+    param($Master, [string]$Name)
+    if ($Master -is [System.Collections.IDictionary]) {
+        foreach ($key in @($Master.Keys)) { if ([string]$key -ieq $Name) { return $Master[$key] } }
+        return $null
+    }
+    foreach($property in @($Master.PSObject.Properties)) { if ($property.Name -ieq $Name) { return $property.Value } }
+    return $null
+}
+
+function New-C154Catalog {
+    param([object[]]$MasterRows)
+    $byCode=@{}; $byName=@{}
+    foreach($m in @($MasterRows)) {
+        if($null -eq $m) {continue}
+        $code=[int](Get-C154Setting $m 'Code')
+        $name=([string](Get-C154Setting $m 'Name')).Trim()
+        if($code -le 0 -or [string]::IsNullOrWhiteSpace($name) -or $byCode.ContainsKey($code)) { throw 'C154 fiscal catalog has invalid/duplicate master.' }
+        $byCode[$code]=$m
+        $key=$name.ToUpperInvariant()
+        if(-not $byName.ContainsKey($key)) { $byName[$key]=@() }
+        $byName[$key]=@($byName[$key])+@($m)
+    }
+    return @{ ByCode=$byCode; ByName=$byName; NativeWriteAuthorized=$false }
+}
+
+function Assert-C154ActiveMaster {
+    param($Master,[int]$ExpectedType)
+    if($null -eq $Master) {throw 'C154 selected fiscal master not found.'}
+    if([int](Get-C154Setting $Master 'MasterType') -ne $ExpectedType) {throw 'C154 master has incorrect BUSY MasterType.'}
+    if([bool](Get-C154Setting $Master 'BlockedMaster') -or [bool](Get-C154Setting $Master 'DeactiveMaster')) { throw 'C154 inactive/blocked master cannot be posted.' }
+}
+
+function Resolve-C154BillSundry {
+    param($Row, $Catalog)
+    $name=([string](Get-C154Setting $Row 'name')).Trim()
+    $code=[int](Get-C154Setting $Row 'masterCode')
+    if($code -le 0) { $code=[int](Get-C154Setting $Row 'code') }
+    if($code -gt 0) {
+        if(-not $Catalog.ByCode.ContainsKey($code)) {throw 'C154 selected Bill Sundry code not found in active fiscal masters.'}
+        $master=$Catalog.ByCode[$code]
+        if($name -and ([string](Get-C154Setting $master 'Name')).Trim() -cne $name) {throw 'C154 stale Bill Sundry code/name mismatch; refresh masters.'}
+    } else {
+        # Existing legacy drafts can be resolved by exact UNIQUE name, never a regex.
+        if(-not $name) {throw 'C154 Bill Sundry master identity missing.'}
+        $key=$name.ToUpperInvariant()
+        if(-not $Catalog.ByName.ContainsKey($key) -or @($Catalog.ByName[$key]).Count -ne 1) {throw 'C154 legacy Bill Sundry name cannot be uniquely resolved.'}
+        $master=@($Catalog.ByName[$key])[0]
+    }
+    Assert-C154ActiveMaster -Master $master -ExpectedType 9
+    return $master
+}
