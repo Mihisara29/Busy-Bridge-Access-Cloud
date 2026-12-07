@@ -425,3 +425,48 @@ function Resolve-C154BillSundry {
     Assert-C154ActiveMaster -Master $master -ExpectedType 9
     return $master
 }
+
+# Feature 2E: EXPERIMENTAL native-master posting-rule resolver; not activated for LIVE/LOCAL writes.
+
+function Resolve-C186ExperimentalPostingRule {
+    param($Master,$Catalog,[switch]$C187SpecialExperiment)
+    Assert-C154ActiveMaster -Master $Master -ExpectedType 9
+    $code=[int](Get-C154Setting $Master 'Code')
+    $add=[int](Get-C154Setting $Master 'I1')
+    $method=[int](Get-C154Setting $Master 'I2')
+    $ledger=[int](Get-C154Setting $Master 'CM1')
+    $ledger2=[int](Get-C154Setting $Master 'CM2')
+    $ledger3=[int](Get-C154Setting $Master 'CM3')
+    $special=[bool](Get-C154Setting $Master 'B7')
+    if($add -notin @(0,1)) {throw "C186 unsupported native sign configuration for master $code."}
+    if($method -notin @(0,1)) {throw "C186 unsupported native calculation method for master $code."}
+    # C187: no master name/code whitelist. Third-ledger native master properties
+    # are modeled separately as an *experimental accounting hypothesis*.
+    # For the LIVE pilot only, a positive third-ledger entry offsets a subtractive
+    # sundry without reducing the gross party ledger, consistent with the C74
+    # documented BUSY gift accounting family. Native SQL readback remains final.
+    if($special -or $ledger3 -gt 0){
+        if(-not $C187SpecialExperiment){throw "C186 special third-ledger/gift settings cannot be reconstructed for master $code."}
+        if($ledger3 -le 0 -or -not $Catalog.ByCode.ContainsKey($ledger3)){
+            throw "C187 native master $code has no resolvable third ledger; no COM save."
+        }
+        Assert-C154ActiveMaster -Master $Catalog.ByCode[$ledger3] -ExpectedType 2
+        $kind=if($method -eq 0){'FLAT_THIRD_LEDGER'}else{'PERCENT_THIRD_LEDGER'}
+        return @{Rule=$kind;Sign=$(if($add -eq 1){1}else{-1});AccountCode=$ledger3;
+            Reason='C187 native third-ledger experimental hypothesis, unproven until BUSY readback';
+            NativeCalculationCode=[int](Get-C154Setting $Master 'I5');
+            NativeAdjustCode=[int](Get-C154Setting $Master 'I7')}
+    }
+    if($ledger -eq 0 -and $ledger2 -ne 0){throw "C186 inconsistent native ledger linkage for master $code."}
+    if($ledger -gt 0){
+        if($ledger2 -ne $ledger){throw "C186 inconsistent separate-account masters for $code."}
+        if(-not $Catalog.ByCode.ContainsKey($ledger)){throw "C186 native accounting ledger not found for $code."}
+        Assert-C154ActiveMaster -Master $Catalog.ByCode[$ledger] -ExpectedType 2
+    }
+    $rule = if($method -eq 0){ if($ledger -gt 0){'FLAT_SEPARATE_LEDGER'}else{'FLAT_CONSOLIDATED'} }
+        else { if($ledger -gt 0){'PERCENT_SEPARATE_LEDGER'}else{'PERCENT_CONSOLIDATED'} }
+    return @{Rule=$rule;Sign=$(if($add -eq 1){1}else{-1});AccountCode=$ledger;
+        Reason='C186 unverified native-master-driven experimental hypothesis';
+        NativeCalculationCode=[int](Get-C154Setting $Master 'I5');
+        NativeAdjustCode=[int](Get-C154Setting $Master 'I7')}
+}
