@@ -2,7 +2,7 @@
 # Extracted from vouchers.ps1. Keep functions behavior-compatible with the monolith.
 
 function Build-BillSundriesXml {
-    param($billSundries)
+    param($billSundries, [decimal]$PercentBaseAmount = 0)
 
     if (-not $billSundries -or $billSundries.Count -eq 0) {
         return ""
@@ -16,6 +16,10 @@ function Build-BillSundriesXml {
         $xml += "<Amt>$($bs.amount)</Amt>"
         if ($bs.percentVal) {
             $xml += "<PercentVal>$($bs.percentVal)</PercentVal>"
+            if ($PercentBaseAmount -gt 0) {
+                $baseText = $PercentBaseAmount.ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)
+                $xml += "<PercentOperatedOn>$baseText</PercentOperatedOn>"
+            }
         }
         $xml += "</BSDetail>"
     }
