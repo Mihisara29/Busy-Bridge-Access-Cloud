@@ -70,6 +70,60 @@ function Get-SqlDatabaseName {
     return "Busy" + $clean + "_db"
 }
 
+# C73: read-only health check of the existing shared COM connection.
+# Scoped to the Comp0005 test pilot; Access and other companies retain their
+# existing behavior. An OpenCSDB 3420 exception is NOT proof of a healthy
+# connection. Never accept one unless a live COM recordset identifies the
+# expected fiscal database. Recheck the SAME object before replacing it.
+# C193: verify a reused or newly opened SQL COM object against the fiscal
+# database resolved for the CURRENT configured instance/company, never against
+# a hardcoded Comp0005 name. Access/BDS identity comes from OpenDB parameters.
+function Test-C73BusyComFiscalContext {
+    param($Fi, [string]$InstanceId, [string]$CompanyCode)
+    if($null -eq $Fi -or [string]::IsNullOrWhiteSpace($InstanceId) -or
+       [string]::IsNullOrWhiteSpace($CompanyCode)){return $false}
+    $expected=$null; $dbContext=$null
+    try {
+        $found=Get-InstanceForCompany -CompanyCode $CompanyCode -InstanceId $InstanceId
+        if($null -eq $found -or $null -eq $found.instance){return $false}
+        $dbType=if($null -ne $found.instance.dbType){[int]$found.instance.dbType}else{0}
+        if($dbType -eq 0){return $true}
+        if($dbType -ne 1){return $false}
+        if(-not (Get-Command Get-BusyCloudFastConfigDbContext -CommandType Function -ErrorAction SilentlyContinue)){
+            return $false
+        }
+        $dbContext=Get-BusyCloudFastConfigDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if($null -eq $dbContext -or [int]$dbContext.dbType -ne 1){return $false}
+        $expected=([string]$dbContext.database).Trim()
+    }catch{
+        Write-Host ('  [C193 SQL COM FISCAL PROBE UNAVAILABLE] '+$_.Exception.Message) -ForegroundColor Yellow
+        return $false
+    }finally{
+        if($null -ne $dbContext -and $null -ne $dbContext.connection){$dbContext.connection.Dispose()}
+    }
+    if([string]::IsNullOrWhiteSpace($expected)){return $false}
+    for($check=1;$check -le 2;$check++){
+        $rst=$null
+        try{
+            $rst=$Fi.GetRecordset('SELECT DB_NAME() AS ActiveDB')
+            if($null -ne $rst -and -not [bool]$rst.EOF){
+                $actual=([string]$rst.Fields.Item('ActiveDB').Value).Trim()
+                if(-not [string]::IsNullOrWhiteSpace($actual) -and $actual -ieq $expected){return $true}
+            }
+        }catch{
+            Write-Host ('  [C193 SQL COM FISCAL PROBE] '+$_.Exception.Message) -ForegroundColor DarkYellow
+        }finally{
+            if($null -ne $rst){
+                try{$rst.Close()}catch{}
+                try{[void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($rst)}catch{}
+            }
+        }
+        if($check -eq 1){Start-Sleep -Milliseconds 150}
+    }
+    Write-Host ('  [C193 SQL COM REJECTED] {0}/{1}; expected fiscal DB {2}' -f $InstanceId,$CompanyCode,$expected) -ForegroundColor Yellow
+    return $false
+}
+
 function Connect-BUSY {
     param([string]$InstanceId = "", [string]$CompanyCode = "")
 
@@ -81,15 +135,30 @@ function Connect-BUSY {
     }
 
     if ($script:ActiveConnection -ne $null -and $script:ActiveInstanceId -eq $InstanceId -and $script:ActiveCompanyCode -eq $CompanyCode) {
-        return $script:ActiveConnection
+        # The healthy global COM object is reused by ALL BUSY modules.
+        # Only a failed same-object health check allows replacement.
+        if (Test-C73BusyComFiscalContext -Fi $script:ActiveConnection -InstanceId $InstanceId -CompanyCode $CompanyCode) {
+            return $script:ActiveConnection
+        }
+        Write-Host ('  [C73 SHARED COM UNHEALTHY] {0}/{1}: fiscal verification failed; reconnecting' -f $InstanceId,$CompanyCode) -ForegroundColor Yellow
     }
 
     if ($script:ActiveConnection -ne $null) {
-        Write-Host "Switching Context: Closing $($script:ActiveCompanyCode) and opening $CompanyCode" -ForegroundColor Cyan
-        try { $script:ActiveConnection.CloseDB() } catch {}
-        try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($script:ActiveConnection) | Out-Null } catch {}
-        try { [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers() } catch {}
+        $contextChanged = ($script:ActiveInstanceId -ne $InstanceId -or $script:ActiveCompanyCode -ne $CompanyCode)
+        if ($contextChanged) {
+            Write-Host "Switching Context: Closing $($script:ActiveCompanyCode) and opening $CompanyCode" -ForegroundColor Cyan
+        }
+        $oldShared = $script:ActiveConnection
         $script:ActiveConnection = $null
+        $script:ActiveInstanceId = ''
+        $script:ActiveCompanyCode = ''
+        try { $oldShared.CloseDB() } catch {}
+        try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($oldShared) } catch {}
+        # Preserve context-switch cleanup; avoid an expensive forced GC when
+        # merely replacing an unhealthy shared connection for the same company.
+        if ($contextChanged) {
+            try { [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers() } catch {}
+        }
     }
 
     $bPath  = $staticConfig.BUSY_PATH
@@ -116,7 +185,8 @@ function Connect-BUSY {
     }
 
     $retryCount = 0
-    while ($retryCount -lt $script:maxRetries) {
+    $connectAttemptLimit = if ($dbType -eq 1) { 2 } else { $script:maxRetries }
+    while ($retryCount -lt $connectAttemptLimit) {
         try {
             Write-DebugLog "Connecting to BUSY ($CompanyCode) via COM (DbType=$dbType)..."
 
@@ -131,13 +201,23 @@ function Connect-BUSY {
                 try {
                     $connected = $fi.OpenCSDB($bPath, $sqlServer, $sqlUser, $sqlPassword, $CompanyCode)
                 } catch {
-                    Write-Host "  [WARN] OpenCSDB internal exception (non-fatal): $($_.Exception.Message)" -ForegroundColor DarkYellow
-                    # COM returned True before throwing — treat as connected
-                    $connected = $true
+                    Write-Host "  [WARN] OpenCSDB exception; checking fiscal COM context: $($_.Exception.Message)" -ForegroundColor DarkYellow
+                    # An exception does NOT mean success. Accept this COM object
+                    # only after a read-only native fiscal DB identity check.
+                    $connected = Test-C73BusyComFiscalContext -Fi $fi -InstanceId $InstanceId -CompanyCode $CompanyCode
                 }
             } else {
                 # MS Access Mode — use OpenDB
                 $connected = $fi.OpenDB($bPath, $dPath, $CompanyCode, $dbType)
+            }
+
+            # C73: OpenCSDB can throw 3420 and be treated as connected above.
+            # Prove the object really reads the correct fiscal SQL database
+            # before making it the global active object for Comp0005.
+            if ($connected -eq $true -and
+                -not (Test-C73BusyComFiscalContext -Fi $fi -InstanceId $InstanceId -CompanyCode $CompanyCode)) {
+                Write-Host ('  [C73 COM OPEN REJECTED] {0}/{1}: active fiscal SQL database not verified' -f $InstanceId,$CompanyCode) -ForegroundColor Yellow
+                $connected = $false
             }
 
             if ($connected -eq $true) {
@@ -147,9 +227,10 @@ function Connect-BUSY {
                 $script:ActiveCompanyCode = $CompanyCode
                 return $fi
             } else {
+                try { $fi.CloseDB() } catch {}
                 try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($fi) | Out-Null } catch {}
                 $retryCount++
-                Start-Sleep -Seconds 1
+                Start-Sleep -Milliseconds 350
             }
         } catch {
             Write-Host "  [WARN] Connect-BUSY attempt $($retryCount+1) failed: $($_.Exception.Message)" -ForegroundColor DarkYellow
