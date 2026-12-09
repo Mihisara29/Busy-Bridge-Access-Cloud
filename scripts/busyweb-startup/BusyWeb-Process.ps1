@@ -12,6 +12,12 @@ try {
     Write-Host "[BUSYWEB] Starting $Component" -ForegroundColor Cyan
     switch ($Component) {
         'Main' {
+            # C168: only this child process gets the C166/Comp0005 test flags.
+            if ([IntPtr]::Size -ne 4) { throw 'Main requires 32-bit PowerShell for BUSY COM.' }
+            $env:BUSYCLOUD_C156_MASTER_DRIVEN_TEST_GATE = '1'
+            $env:BUSYCLOUD_C153_COMP0005_ADDITIVE_GATE = '0'
+            $env:BUSYCLOUD_C145_COMP0005_TEST_GATE = '0'
+            Write-Host '[C168-MAIN] Comp0005 TEST masterDrivenGate=1; C145/C153 gates=0' -ForegroundColor Yellow
             Set-Location -LiteralPath $BackendRoot
             & (Join-Path $BackendRoot 'busy_api.ps1') -Port 8081 -ServiceMode Main
             break
