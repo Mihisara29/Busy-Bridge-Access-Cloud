@@ -5287,3 +5287,221 @@ function Test-OfflinePurchaseNativeReadinessE2 {
             'DURABLE_IDEMPOTENCY_AND_COM_OUTCOME')
     }
 }
+
+
+# -----------------------------------------------------------------------------
+# E3B: READ-ONLY SIMPLE PURCHASE NATIVE ROW RECONCILIATION
+# Calibrated to a real Comp0005 fixture (14165, VchType=2, Rs.6001).
+# This verifies ONLY the simple no-Bill-Sundry Purchase shape seen in that
+# fixture. It must NEVER be used to authorize posting, mark a LOCAL voucher as
+# SYNCING/SYNCED, or infer correctness of tax/discount/sundry arrangements.
+# -----------------------------------------------------------------------------
+function Test-OfflinePurchaseSimpleNativeSnapshotE3B {
+    param(
+        $Headers,
+        $Accounts,
+        $Items,
+        $Sundries,
+        $References,
+        [int]$ExpectedVchCode = 0
+    )
+
+    $errors = New-Object 'System.Collections.Generic.List[string]'
+    $warnings = New-Object 'System.Collections.Generic.List[string]'
+    $headersFound = @($Headers | Where-Object { $null -ne $_ })
+    $accountRows = @($Accounts | Where-Object { $null -ne $_ })
+    $itemRows = @($Items | Where-Object { $null -ne $_ })
+    $sundryRows = @($Sundries | Where-Object { $null -ne $_ })
+    $refRows = @($References | Where-Object { $null -ne $_ })
+
+    $voucherCode = 0
+    $headerAmount = [decimal]0
+    $accountTotal = [decimal]0
+    $itemTotal = [decimal]0
+    $partyCode = 0
+
+    if ($headersFound.Count -ne 1) {
+        [void]$errors.Add('E3B_HEADER_COUNT_NOT_ONE')
+    } else {
+        $header = $headersFound[0]
+        try {
+            $voucherCode = [int]$header.VchCode
+            $partyCode = [int]$header.MasterCode1
+            $headerAmount = [decimal]$header.VchAmtBaseCur
+            if ([int]$header.VchType -ne 2 -or $voucherCode -le 0 -or
+                $partyCode -le 0 -or [int]$header.VchSeriesCode -le 0 -or
+                $headerAmount -le 0 -or
+                [string]::IsNullOrWhiteSpace(([string]$header.VchNo).Trim()) -or
+                [string]::IsNullOrWhiteSpace((Get-OfflineSyncDateKey -Value $header.Date))) {
+                [void]$errors.Add('E3B_INVALID_PURCHASE_HEADER')
+            }
+            if ($ExpectedVchCode -gt 0 -and $voucherCode -ne $ExpectedVchCode) {
+                [void]$errors.Add('E3B_VOUCHER_CODE_MISMATCH')
+            }
+        } catch {
+            [void]$errors.Add('E3B_INVALID_HEADER_AMOUNT_OR_IDENTITY')
+        }
+    }
+
+    # Do not extrapolate a no-sundry fixture to purchases containing VAT,
+    # freight, discounts or third-ledger adjustments. Those need native samples.
+    if ($sundryRows.Count -gt 0) {
+        [void]$errors.Add('E3B_BILL_SUNDRY_PURCHASE_NOT_YET_VERIFIED')
+    }
+    if ($accountRows.Count -ne 2) {
+        [void]$errors.Add('E3B_SIMPLE_PURCHASE_REQUIRES_TWO_ACCOUNT_ROWS')
+    } else {
+        try {
+            $supplierRows = @($accountRows | Where-Object { [int]$_.MasterCode1 -eq $partyCode })
+            $purchaseRows = @($accountRows | Where-Object { [int]$_.MasterCode1 -ne $partyCode })
+            if ($supplierRows.Count -ne 1 -or $purchaseRows.Count -ne 1) {
+                [void]$errors.Add('E3B_ACCOUNT_IDENTITY_MISMATCH')
+            } else {
+                $supplierAmount = [decimal]$supplierRows[0].Value1
+                $purchaseAmount = [decimal]$purchaseRows[0].Value1
+                $accountTotal = $supplierAmount + $purchaseAmount
+                if ([math]::Abs($supplierAmount - $headerAmount) -gt [decimal]0.02 -or
+                    [math]::Abs($purchaseAmount + $headerAmount) -gt [decimal]0.02 -or
+                    [math]::Abs($accountTotal) -gt [decimal]0.02) {
+                    [void]$errors.Add('E3B_ACCOUNT_AMOUNT_OR_SIGN_MISMATCH')
+                }
+            }
+        } catch {
+            [void]$errors.Add('E3B_ACCOUNT_AMOUNT_NOT_READABLE')
+        }
+    }
+
+    if ($itemRows.Count -lt 1) {
+        [void]$errors.Add('E3B_NO_PURCHASE_ITEM_ROWS')
+    } else {
+        try {
+            $seenNumbers = @{}
+            foreach ($item in $itemRows) {
+                $number = [int]$item.SrNo
+                if ($number -le 0 -or $seenNumbers.ContainsKey($number) -or
+                    [int]$item.MasterCode1 -le 0 -or
+                    [decimal]$item.Value1 -le 0 -or [decimal]$item.D5 -le 0) {
+                    [void]$errors.Add('E3B_ITEM_IDENTITY_QUANTITY_OR_AMOUNT_INVALID')
+                    break
+                }
+                $seenNumbers[$number] = $true
+                # Native fixture's D5 contains the item amount, unlike Value3
+                # which appears to hold the rate. The E3B scope is limited.
+                $itemTotal += [decimal]$item.D5
+            }
+            if ([math]::Abs($itemTotal - $headerAmount) -gt [decimal]0.02) {
+                [void]$errors.Add('E3B_ITEM_AMOUNT_SUM_MISMATCH')
+            }
+        } catch {
+            [void]$errors.Add('E3B_ITEM_AMOUNT_NOT_READABLE')
+        }
+    }
+
+    if ($refRows.Count -ne 1) {
+        [void]$errors.Add('E3B_EXPECTED_ONE_SUPPLIER_NEW_REFERENCE')
+    } else {
+        try {
+            $r = $refRows[0]
+            if ([int]$r.RecType -ne 1 -or [int]$r.Method -ne 1 -or
+                [int]$r.MasterCode1 -ne $partyCode -or
+                [int]$r.NewRefVchType -ne 2 -or
+                [int]$r.NewRefVchCode -ne $voucherCode -or
+                [math]::Abs([decimal]$r.Value1 - $headerAmount) -gt [decimal]0.02) {
+                [void]$errors.Add('E3B_NEW_REFERENCE_IDENTITY_OR_AMOUNT_MISMATCH')
+            }
+        } catch {
+            [void]$errors.Add('E3B_NEW_REFERENCE_NOT_READABLE')
+        }
+    }
+
+    [void]$warnings.Add('E3B is a read-only SIMPLE Purchase native fixture check; it cannot validate the original LOCAL payload.')
+    [void]$warnings.Add('No native Purchase Bill Sundry/discount/tax parity is established by the available historical fixtures.')
+    [void]$warnings.Add('A matched fixture does not authorize native COM posting or a SYNCED transition.')
+
+    return @{
+        success = ($errors.Count -eq 0)
+        readOnly = $true
+        nativePostingAuthorized = $false
+        syncTransitionAuthorized = $false
+        scope = 'SIMPLE_PURCHASE_NATIVE_FIXTURE_NO_SUNDRIES_ONLY'
+        vchType = 2
+        vchCode = $voucherCode
+        headerAmount = [double]$headerAmount
+        itemTotal = [double]$itemTotal
+        accountBalance = [double]$accountTotal
+        accountRows = $accountRows.Count
+        itemRows = $itemRows.Count
+        sundryRows = $sundryRows.Count
+        referenceRows = $refRows.Count
+        errors = @($errors.ToArray())
+        warnings = @($warnings.ToArray())
+    }
+}
+
+# Read-only native SQL wrapper for the historical fixture or any other existing
+# simple Purchase record in the authenticated TEST company. This function is not
+# an HTTP route, and it does not search for or mutate offline ledger records.
+function Get-OfflinePurchaseNativeSqlFixtureE3B {
+    param(
+        [Parameter(Mandatory = $true)]$AuthResult,
+        [Parameter(Mandatory = $true)][string]$InstanceId,
+        [Parameter(Mandatory = $true)][string]$CompanyCode,
+        [Parameter(Mandatory = $true)][int]$VchCode
+    )
+
+    $deny = @{
+        success = $false; readOnly = $true; nativePostingAuthorized = $false
+        syncTransitionAuthorized = $false; vchType = 2; vchCode = $VchCode
+        errors = @('E3B_READ_ONLY_NATIVE_LOOKUP_NOT_AVAILABLE')
+    }
+    $user = Get-OfflineSyncPropertyValue -Object $AuthResult -Names @('user') -DefaultValue $null
+    $userName = ([string](Get-OfflineSyncPropertyValue -Object $user -Names @('name') -DefaultValue '')).Trim()
+    if ([string]::IsNullOrWhiteSpace($userName) -or $VchCode -le 0 -or
+        $InstanceId -ine 'instance_2' -or $CompanyCode -ine 'Comp0005') {
+        $deny.errors = @('E3B_AUTH_OR_TEST_COMPANY_SCOPE_REQUIRED')
+        return $deny
+    }
+
+    $connection = $null
+    try {
+        foreach ($required in @('Get-BusyCloudFastConfigDbContext', 'Get-C192NativeReadRows')) {
+            if (-not (Get-Command $required -CommandType Function -ErrorAction SilentlyContinue)) {
+                throw ('E3B_MISSING_DEPENDENCY: ' + $required)
+            }
+        }
+        $ctx = Get-BusyCloudFastConfigDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if ($null -eq $ctx -or $null -eq $ctx.connection -or [int]$ctx.dbType -ne 1) {
+            throw 'E3B_CURRENT_SQL_FISCAL_CONNECTION_UNAVAILABLE'
+        }
+        $connection = $ctx.connection
+        $p = @{ Code = $VchCode }
+        $heads = @(Get-C192NativeReadRows -Connection $connection -IsSqlServer $true -Sql @'
+SELECT [VchCode],[VchType],[VchNo],[Date],[VchSeriesCode],[MasterCode1],[VchAmtBaseCur]
+FROM [Tran1] WHERE [VchType]=2 AND [VchCode]=@Code
+'@ -Parameters $p)
+        $details = @(Get-C192NativeReadRows -Connection $connection -IsSqlServer $true -Sql @'
+SELECT [RecType],[SrNo],[MasterCode1],[Value1],[Value2],[Value3],[D5]
+FROM [Tran2] WHERE [VchType]=2 AND [VchCode]=@Code AND [RecType] IN (1,2,3)
+ORDER BY [RecType],[SrNo]
+'@ -Parameters $p)
+        $refs = @(Get-C192NativeReadRows -Connection $connection -IsSqlServer $true -Sql @'
+SELECT [RecType],[MasterCode1],[Method],[No],[Value1],[NewRefVchType],[NewRefVchCode]
+FROM [Tran3] WHERE [VchType]=2 AND [VchCode]=@Code
+'@ -Parameters $p)
+
+        return Test-OfflinePurchaseSimpleNativeSnapshotE3B `
+            -Headers @($heads) `
+            -Accounts @($details | Where-Object { [int]$_.RecType -eq 1 }) `
+            -Items @($details | Where-Object { [int]$_.RecType -eq 2 }) `
+            -Sundries @($details | Where-Object { [int]$_.RecType -eq 3 }) `
+            -References @($refs) -ExpectedVchCode $VchCode
+    } catch {
+        $deny.errors = @('E3B_NATIVE_READ_FAILED: ' + $_.Exception.Message)
+        return $deny
+    } finally {
+        if ($null -ne $connection) {
+            try { $connection.Close() } catch {}
+            try { $connection.Dispose() } catch {}
+        }
+    }
+}
