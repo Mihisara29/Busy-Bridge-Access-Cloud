@@ -5093,3 +5093,197 @@ function Test-OfflinePurchaseDraftPreviewE1 {
         )
     }
 }
+
+
+# -----------------------------------------------------------------------------
+# E2: READ-ONLY NATIVE PURCHASE READINESS (VchType 2 ONLY)
+# This is NOT an HTTP route and is NEVER a native posting authorization.
+# It reads the authenticated company's CURRENT fiscal Master1 and numbering
+# configuration, then rechecks the current server-side party/item permissions.
+# No offline ledger claim/update, no voucher number reservation, no BUSY COM
+# save, and no Tran1/Tran2/Tran3 writes are performed here.
+# -----------------------------------------------------------------------------
+function Test-OfflinePurchaseNativeReadinessE2 {
+    param(
+        [Parameter(Mandatory = $true)]$Data,
+        [Parameter(Mandatory = $true)]$AuthResult,
+        [Parameter(Mandatory = $true)][string]$InstanceId,
+        [Parameter(Mandatory = $true)][string]$CompanyCode
+    )
+
+    $errors = New-Object 'System.Collections.Generic.List[string]'
+    $warnings = New-Object 'System.Collections.Generic.List[string]'
+    $masterChecks = New-Object 'System.Collections.Generic.List[object]'
+    $numberingSource = ''
+    $permissionsVerified = $false
+    $nativeMastersVerified = $false
+    $numberingVerified = $false
+    $connection = $null
+
+    $structure = Test-OfflinePurchaseDraftPreviewE1 -Data $Data `
+        -AuthResult $AuthResult -InstanceId $InstanceId -CompanyCode $CompanyCode
+
+    if (-not $structure.success) {
+        foreach ($message in @($structure.errors)) { [void]$errors.Add([string]$message) }
+    }
+    foreach ($message in @($structure.warnings)) { [void]$warnings.Add([string]$message) }
+
+    if ($errors.Count -eq 0) {
+        try {
+            $payload = Get-OfflineSyncPropertyValue -Object $Data -Names @('payload') -DefaultValue $null
+            $series = ([string]$structure.series).Trim()
+            $dateText = ([string]$structure.voucherDate).Trim()
+
+            if ($series.Length -gt 128 -or $series -match '[\x00-\x1f]') {
+                throw 'INVALID_SERIES: series contains unsupported characters or exceeds 128 characters.'
+            }
+
+            foreach ($required in @('Get-BusyCloudFastConfigDbContext',
+                                   'Get-WebNumberingConfig',
+                                   'Get-VoucherSeries',
+                                   'Test-VoucherPartyAccountAccess',
+                                   'Test-VoucherItemGroupAccess')) {
+                if (-not (Get-Command $required -CommandType Function -ErrorAction SilentlyContinue)) {
+                    throw ('DEPENDENCY_MISSING: ' + $required)
+                }
+            }
+
+            # The resolver chooses the fiscal database from authenticated server
+            # context, never from payload fields. All queries are SELECT-only.
+            $ctx = Get-BusyCloudFastConfigDbContext `
+                -InstanceId $InstanceId -CompanyCode $CompanyCode
+            if ($null -eq $ctx -or $null -eq $ctx.connection) {
+                throw 'CURRENT_FISCAL_DATABASE_UNAVAILABLE'
+            }
+            $connection = $ctx.connection
+            $isSql = ([int]$ctx.dbType -eq 1)
+
+            $masters = New-Object 'System.Collections.Generic.List[object]'
+            [void]$masters.Add(@{ kind = 'SUPPLIER'; type = 2; name = ([string]$payload.party).Trim() })
+            [void]$masters.Add(@{ kind = 'PURCHASE_TYPE'; type = 14; name = ([string]$payload.purchaseType).Trim() })
+            $line = 0
+            foreach ($item in @($payload.items)) {
+                $line++
+                [void]$masters.Add(@{ kind = ('ITEM_' + $line); type = 6; name = ([string]$item.itemName).Trim() })
+            }
+            foreach ($sundry in @($payload.billSundries)) {
+                if ($null -eq $sundry) { continue }
+                $sundryName = ([string](Get-OfflineSyncPropertyValue -Object $sundry -Names @('name') -DefaultValue '')).Trim()
+                if ($sundryName) {
+                    [void]$masters.Add(@{ kind = 'BILL_SUNDRY'; type = 9; name = $sundryName })
+                }
+            }
+
+            $masterValid = $true
+            foreach ($master in $masters) {
+                $name = ([string]$master.name).Trim()
+                $kind = [string]$master.kind
+                $type = [int]$master.type
+                if (-not $name -or $name.Length -gt 256 -or $name -match '[\x00-\x1f]') {
+                    $masterValid = $false
+                    [void]$errors.Add('INVALID_MASTER_NAME: ' + $kind)
+                    continue
+                }
+                $row = Invoke-OfflineSyncQuerySingle -Connection $connection `
+                    -IsSqlServer $isSql `
+                    -Sql 'SELECT COUNT(*) AS MatchCount FROM Master1 WHERE MasterType = @MasterType AND LTRIM(RTRIM([Name])) = @Name' `
+                    -Parameters @{ MasterType = $type; Name = $name }
+                $count = 0
+                if ($null -ne $row) { $count = [int]$row.MatchCount }
+                [void]$masterChecks.Add(@{ kind = $kind; name = $name; masterType = $type; matches = $count })
+                if ($count -ne 1) {
+                    $masterValid = $false
+                    [void]$errors.Add('MASTER_NOT_UNIQUE_OR_MISSING: ' + $kind + ' (' + $name + '), matches=' + $count)
+                }
+            }
+            $nativeMastersVerified = $masterValid
+
+            # A numbering lookup alone can accept a bare series name that
+            # belongs to a different voucher type. Require an explicitly typed
+            # Purchase (2) series from the active voucher-series lookup.
+            $seriesResult = Get-VoucherSeries -VchType 2 -InstanceId $InstanceId -CompanyCode $CompanyCode
+            $exactPurchaseSeries = $false
+            if ($null -ne $seriesResult -and $seriesResult.success) {
+                foreach ($knownSeries in @($seriesResult.data)) {
+                    if ($null -eq $knownSeries) { continue }
+                    $knownType = 0
+                    [void][int]::TryParse([string]$knownSeries.vchType, [ref]$knownType)
+                    $knownName = Normalize-OfflineSyncSeriesName -Value ([string]$knownSeries.name) -VchType 2
+                    if ($knownType -eq 2 -and $knownName -ieq $series) {
+                        $exactPurchaseSeries = $true
+                        break
+                    }
+                }
+            }
+            if (-not $exactPurchaseSeries) {
+                [void]$errors.Add('PURCHASE_SERIES_TYPE_NOT_VERIFIED')
+            }
+
+            # Read-only, authoritative current numbering settings. NEVER copy
+            # a previewed next number back into the draft or reserve it here.
+            $numbering = Get-WebNumberingConfig -VchType 2 -SeriesName $series `
+                -VoucherDate $dateText -InstanceId $InstanceId -CompanyCode $CompanyCode
+            if ($null -eq $numbering -or -not $numbering.success -or $null -eq $numbering.data) {
+                [void]$errors.Add('PURCHASE_SERIES_OR_NUMBERING_UNAVAILABLE')
+            }
+            else {
+                $numberingSource = ([string]$numbering.data.source).Trim().ToUpperInvariant()
+                if (@('WEB','BUSY') -notcontains $numberingSource -or
+                    ($numberingSource -eq 'WEB' -and -not [bool]$numbering.data.is_active)) {
+                    [void]$errors.Add('PURCHASE_NUMBERING_INACTIVE_OR_UNKNOWN')
+                }
+                else {
+                    $numberingVerified = $exactPurchaseSeries
+                }
+            }
+
+            # Permission checks are run against the same authenticated company.
+            # They are not a substitute for native accounting/approval policy.
+            $partyCheck = Test-VoucherPartyAccountAccess -AuthResult $AuthResult `
+                -Data $payload -InstanceId $InstanceId -CompanyCode $CompanyCode -RequireAuth $true
+            $itemCheck = Test-VoucherItemGroupAccess -AuthResult $AuthResult `
+                -Data $payload -InstanceId $InstanceId -CompanyCode $CompanyCode -RequireAuth $true
+
+            if ($null -eq $partyCheck -or -not $partyCheck.success -or -not $partyCheck.allowed) {
+                [void]$errors.Add('CURRENT_SUPPLIER_PERMISSION_NOT_VERIFIED')
+            }
+            if ($null -eq $itemCheck -or -not $itemCheck.success -or -not $itemCheck.allowed) {
+                [void]$errors.Add('CURRENT_ITEM_PERMISSION_NOT_VERIFIED')
+            }
+            $permissionsVerified = ($null -ne $partyCheck -and $null -ne $itemCheck -and
+                $partyCheck.success -and $partyCheck.allowed -and
+                $itemCheck.success -and $itemCheck.allowed)
+        }
+        catch {
+            [void]$errors.Add('NATIVE_READINESS_CHECK_FAILED: ' + $_.Exception.Message)
+        }
+        finally {
+            if ($null -ne $connection) {
+                try { $connection.Close() } catch {}
+                try { $connection.Dispose() } catch {}
+            }
+        }
+    }
+
+    [void]$warnings.Add('Read-only master/numbering values may change before posting. Recheck at posting time.')
+    [void]$warnings.Add('Purchase totals, tax, Bill Sundry arithmetic and Tran1/Tran2/Tran3 reconciliation are NOT approved.')
+    return @{
+        success = ($errors.Count -eq 0)
+        readOnly = $true
+        nativePostingAuthorized = $false
+        status = if ($errors.Count -eq 0) { 'NATIVE_READINESS_PREVIEW_ONLY' } else { 'NATIVE_READINESS_FAILED' }
+        vchType = 2
+        localId = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('localId') -DefaultValue '')).Trim()
+        currentMasterChecks = @($masterChecks.ToArray())
+        nativeMastersVerified = $nativeMastersVerified
+        numberingVerified = $numberingVerified
+        numberingSource = $numberingSource
+        permissionsVerified = $permissionsVerified
+        errors = @($errors.ToArray())
+        warnings = @($warnings.ToArray())
+        outstandingChecks = @('SERVER_AUTHENTICATED_HTTP_ROUTE',
+            'PURCHASE_BUSINESS_ACCOUNTING_AND_TAX',
+            'PURCHASE_TRAN1_TRAN2_TRAN3_READBACK',
+            'DURABLE_IDEMPOTENCY_AND_COM_OUTCOME')
+    }
+}
