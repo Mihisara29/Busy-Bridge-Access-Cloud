@@ -1,8 +1,14 @@
-# 07-lookups.ps1
+﻿# 07-lookups.ps1
 # Extracted from vouchers.ps1. Keep functions behavior-compatible with the monolith.
 
 # STABILITY RESTORE: exact Get-VoucherSeries behavior from the proven monolith.
 # Uses BUSY CFixedInterface/GetRecordset instead of short-timeout direct SQL.
+# C61: accounts.ps1 is loaded before vouchers.ps1 in BusyWeb Main.
+# Retain its direct-fiscal Get-VoucherSeries implementation when present.
+# The legacy COM implementation is a fallback only for standalone loader use.
+# This avoids a COM GetRecordset returning an empty series list even though
+# the company fiscal Master1 contains configured Sale series.
+if (-not (Get-Command 'Get-VoucherSeries' -CommandType Function -ErrorAction SilentlyContinue)) {
 function Get-VoucherSeries {
     param([int]$VchType = 0,
         [string]$InstanceId = "",
@@ -110,6 +116,8 @@ function Get-VoucherSeries {
     } finally {
         Disconnect-BUSY $fi
     }
+}
+
 }
 
 function Get-VoucherInputTypes {
