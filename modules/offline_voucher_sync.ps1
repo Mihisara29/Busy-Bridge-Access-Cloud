@@ -1,4 +1,4 @@
-# modules/offline_voucher_sync.ps1
+﻿# modules/offline_voucher_sync.ps1
 # -----------------------------------------------------------------------------
 # BusyCloud Local Voucher Synchronization (NEW implementation)
 #
@@ -730,6 +730,9 @@ function Set-OfflineSyncLedgerSynced {
         [Parameter(Mandatory = $true)][string]$InstanceId,
         [Parameter(Mandatory = $true)][string]$CompanyCode,
         [string]$ProcessingToken = '',
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('PROCESSING', 'REVIEW_REQUIRED')]
+        [string]$ExpectedStatus,
         [Parameter(Mandatory = $true)][string]$FinalVchNo,
         [int]$FinalVchCode = 0,
         [string]$WarningMessage = ''
@@ -750,9 +753,23 @@ function Set-OfflineSyncLedgerSynced {
         CompanyCode = $CompanyCode
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($ProcessingToken)) {
+    # C131: compare-and-swap finalization. A posted voucher may exist even
+    # when our ledger ownership has changed. Never mark an unrelated state
+    # SYNCED. An active posting requires its exact ownership token; a manual
+    # reconciliation requires a tokenless REVIEW_REQUIRED row.
+    $parameters['ExpectedStatus'] = $ExpectedStatus
+    if ($ExpectedStatus -eq 'PROCESSING') {
+        if ([string]::IsNullOrWhiteSpace($ProcessingToken)) {
+            throw 'C131_OFFLINE_SYNC_PROCESSING_TOKEN_REQUIRED: reconcile the native voucher; do not retry creation.'
+        }
         $whereToken = ' AND [ProcessingToken] = @ProcessingToken'
         $parameters['ProcessingToken'] = $ProcessingToken
+    }
+    else {
+        if (-not [string]::IsNullOrWhiteSpace($ProcessingToken)) {
+            throw 'C131_OFFLINE_SYNC_REVIEW_TOKEN_UNEXPECTED: manual review must be tokenless.'
+        }
+        $whereToken = ' AND [ProcessingToken] IS NULL'
     }
 
     $sql = @"
@@ -768,14 +785,26 @@ SET [Status] = 'SYNCED',
     [SyncedAt] = @SyncedAt
 WHERE [LocalId] = @LocalId
   AND [InstanceId] = @InstanceId
-  AND [CompanyCode] = @CompanyCode$($whereToken)
+  AND [CompanyCode] = @CompanyCode
+  AND [Status] = @ExpectedStatus$($whereToken)
 "@
 
-    return Invoke-OfflineSyncNonQuery `
+    # C129: The native readback may have succeeded while the ownership token
+    # changed, or the durable ledger write matched no row. Never report a
+    # voucher as SYNCED unless exactly one ledger row was finalized.
+    # Throwing here fails closed; callers must not perform a second native create.
+    $affected = [int](Invoke-OfflineSyncNonQuery `
         -Connection $Connection `
         -IsSqlServer $IsSqlServer `
         -Sql $sql `
-        -Parameters $parameters
+        -Parameters $parameters)
+
+    if ($affected -ne 1) {
+        throw ('C129_OFFLINE_SYNC_FINALIZE_NOT_DURABLE: expected exactly one ' +
+            'ledger row in SYNCED/COMPLETED transition; affected=' + $affected +
+            '. Reconcile the existing BUSY voucher. Never create it again automatically.')
+    }
+    return $affected
 }
 
 function Claim-OfflineSyncExistingRecord {
@@ -926,6 +955,30 @@ WHERE [LocalId] = @LocalId
     if ($status -eq 'FAILED') {
         $canRetry = 0
         try { $canRetry = [int]$Record.CanRetry } catch {}
+
+        # C108.1: only the exact pre-numbering, pre-native validation rejection
+        # is a deterministic 422 on repeat. Never reclassify uncertain posting,
+        # ordinary FAILED rows or REVIEW_REQUIRED as deterministic failures.
+        # A changed payload must use a NEW localId (the immutable idempotency
+        # hash is checked ABOVE this branch). Do not secretly reset this row.
+        $preSaveMarker = 'C108_SALE_SUNDRY_PRE_SAVE_REJECTED:'
+        $savedError = [string]$Record.ErrorMessage
+        $postingCandidate = ([string]$Record.PostingVchNo).Trim()
+        if ($canRetry -ne 1 -and $phase -eq 'FAILED' -and
+            [string]::IsNullOrWhiteSpace($postingCandidate) -and
+            $savedError.StartsWith($preSaveMarker,[System.StringComparison]::Ordinal)) {
+            return @{
+                success = $false
+                created = $false
+                reviewRequired = $false
+                retryable = $false
+                canRetry = $false
+                httpStatus = 422
+                errorCode = 'C108_SALE_SUNDRY_PRE_SAVE_REJECTED'
+                error = $savedError
+                message = 'This draft was rejected before a BUSY save. To change it, create a new local draft with a new localId; do not retry this unchanged record.'
+            }
+        }
 
         if ($canRetry -ne 1) {
             return @{
@@ -1265,7 +1318,7 @@ SELECT TOP 1
     [VchAmtBaseCur]
 FROM [Tran1]
 WHERE [VchType] = @VchType
-  AND [VchNo] = @VchNo
+  AND LTRIM(RTRIM([VchNo])) = @VchNo
 $seriesFilter
 ORDER BY [VchCode] DESC
 "@
@@ -1553,6 +1606,877 @@ function Get-OfflineSyncItemSignature {
     return ('{0}|{1}' -f $name, $qty.ToString('0.####', [System.Globalization.CultureInfo]::InvariantCulture))
 }
 
+
+# C64 - Native SQL Sale verification. This is read-only and only accepts the
+# deliberately narrow, verified Discount bill sundry type. It never creates or
+# modifies a BUSY voucher; no generic GIFT VOUCHER accounting assumptions.
+function Get-OfflineC64SqlRows {
+    param($Connection, [string]$Sql, [hashtable]$Parameters = @{})
+    $command = New-OfflineSyncDbCommand -Connection $Connection -IsSqlServer $true -Sql $Sql -Parameters $Parameters
+    $reader = $null
+    try {
+        $reader = $command.ExecuteReader()
+        while ($reader.Read()) {
+            $values = [ordered]@{}
+            for ($i=0; $i -lt $reader.FieldCount; $i++) {
+                $values[$reader.GetName($i)] = if ($reader.IsDBNull($i)) { $null } else { $reader.GetValue($i) }
+            }
+            [pscustomobject]$values
+        }
+    }
+    finally {
+        if ($null -ne $reader) { $reader.Close(); $reader.Dispose() }
+        $command.Dispose()
+    }
+}
+
+function Test-OfflineC64DiscountSaleIntegrity {
+    param(
+        $Connection, $Header, $ExpectedPayload, [string]$VoucherDate,
+        [string]$ExpectedSeries
+    )
+    $reasons = New-Object System.Collections.ArrayList
+    $code = [int]$Header.VchCode
+    $number = ([string]$Header.VchNo).Trim()
+    $party = Get-OfflineSyncMasterName -Connection $Connection -IsSqlServer $true -Code ([int]$Header.MasterCode1)
+    $nativeSeries = Normalize-OfflineSyncSeriesName -Value (
+        Get-OfflineSyncMasterName -Connection $Connection -IsSqlServer $true -Code ([int]$Header.VchSeriesCode)
+    ) -VchType 9
+    $expectedSeriesNormalized = Normalize-OfflineSyncSeriesName -Value $ExpectedSeries -VchType 9
+    $expectedParty = ([string]$ExpectedPayload.party).Trim()
+    $partyOK = ($expectedParty.Length -gt 0 -and $party.Equals($expectedParty,[System.StringComparison]::OrdinalIgnoreCase))
+    $dateOK = ((Get-OfflineSyncDateKey -Value $Header.Date) -eq (Get-OfflineSyncDateKey -Value $VoucherDate))
+    $seriesOK = ($expectedSeriesNormalized.Length -gt 0 -and $nativeSeries.Equals($expectedSeriesNormalized,[System.StringComparison]::OrdinalIgnoreCase))
+    if (-not $partyOK) { [void]$reasons.Add('Party mismatch.') }
+    if (-not $dateOK) { [void]$reasons.Add('Voucher date mismatch.') }
+    if (-not $seriesOK) { [void]$reasons.Add('Voucher series mismatch.') }
+
+    $expectedItems = @($ExpectedPayload.items | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.itemName) })
+    $expectedBS = @($ExpectedPayload.billSundries | Where-Object { $null -ne $_ -and [decimal]$_.amount -ne 0 })
+    $detail = @(Get-OfflineC64SqlRows -Connection $Connection -Sql @"
+SELECT T.[RecType],T.[SrNo],T.[MasterCode1],T.[Value1],T.[Value2],T.[Value3],T.[D2],T.[D5],
+       M.[Name] AS [MasterName]
+FROM [Tran2] T
+LEFT JOIN [Master1] M ON M.[Code] = T.[MasterCode1]
+WHERE T.[VchType] = 9 AND T.[VchCode] = @Code AND T.[RecType] IN (1,2,3)
+ORDER BY T.[RecType],T.[SrNo]
+"@ -Parameters @{Code=$code})
+    $items = @($detail | Where-Object { [int]$_.RecType -eq 2 })
+    $sundries = @($detail | Where-Object { [int]$_.RecType -eq 3 })
+    $ledgerRows = @($detail | Where-Object { [int]$_.RecType -eq 1 })
+    $itemsOK = ($expectedItems.Count -gt 0 -and $items.Count -eq $expectedItems.Count)
+    $sundriesOK = ($expectedBS.Count -gt 0 -and $sundries.Count -eq $expectedBS.Count)
+    $gross = [decimal]0
+    $discounts = [decimal]0
+    $usedItemSrs = @{}
+    $usedSundrySrs = @{}
+    foreach ($item in $expectedItems) {
+        $matched = @($items | Where-Object { [int]$_.SrNo -eq [int]$item.srNo })
+        if ($matched.Count -ne 1 -or $usedItemSrs.ContainsKey([string]$item.srNo)) { $itemsOK=$false; continue }
+        $usedItemSrs[[string]$item.srNo] = $true
+        $native = $matched[0]
+        $codeExpected=0
+        try { $codeExpected=[int]$item.itemCode } catch {}
+        $expectedName=([string]$item.itemName).Trim()
+        $nameOK = ($expectedName.Length -gt 0 -and ([string]$native.MasterName).Trim().Equals($expectedName,[System.StringComparison]::OrdinalIgnoreCase))
+        $codeOK=($codeExpected -gt 0 -and [int]$native.MasterCode1 -eq $codeExpected)
+        $qOK=([math]::Abs([math]::Abs([decimal]$native.Value1)-[decimal]$item.qty) -le [decimal]0.0001)
+        # This targeted native validator only accepts main-unit Sales with
+        # unity conversions. Alternate/mixed units stay in manual review.
+        $conversionOK=$false
+        try {
+            $conversionOK=([decimal]$item.conFactor -eq 1 -and
+                [decimal]$item.altQtyConFactor -eq 1 -and
+                [math]::Abs([math]::Abs([decimal]$native.Value2)-[decimal]$item.altQty) -le [decimal]0.0001)
+        } catch {}
+        $rateOK=([math]::Abs([decimal]$native.D2-[decimal]$item.price) -le [decimal]0.02)
+        $amountOK=([math]::Abs([decimal]$native.D5-[decimal]$item.amount) -le [decimal]0.02)
+        if (-not ($nameOK -and $codeOK -and $qOK -and $conversionOK -and $rateOK -and $amountOK)) { $itemsOK=$false }
+        $gross += [decimal]$item.amount
+    }
+    foreach ($bs in $expectedBS) {
+        $name=([string]$bs.name).Trim()
+        # Explicitly refuse arbitrary/additive bill sundries and alternate sign treatments.
+        if (-not $name.Equals('Discount',[System.StringComparison]::OrdinalIgnoreCase)) { $sundriesOK=$false; continue }
+        $matched = @($sundries | Where-Object { [int]$_.SrNo -eq [int]$bs.srNo })
+        if ($matched.Count -ne 1 -or $usedSundrySrs.ContainsKey([string]$bs.srNo)) { $sundriesOK=$false; continue }
+        $usedSundrySrs[[string]$bs.srNo] = $true
+        $native = $matched[0]
+        $nameOK = ([string]$native.MasterName).Trim().Equals('Discount',[System.StringComparison]::OrdinalIgnoreCase)
+        $amtOK = ([math]::Abs([math]::Abs([decimal]$native.Value3)-[math]::Abs([decimal]$bs.amount)) -le [decimal]0.02)
+        if (-not ($nameOK -and $amtOK)) { $sundriesOK=$false }
+        $discounts += [math]::Abs([decimal]$bs.amount)
+    }
+    $expectedNet = [math]::Round($gross - $discounts,2,[System.MidpointRounding]::AwayFromZero)
+    $nativeNet = [math]::Round([math]::Abs([decimal]$Header.VchAmtBaseCur),2)
+    $amountOK = ($expectedNet -gt 0 -and [math]::Abs($nativeNet-$expectedNet) -le [decimal]0.02)
+    # The native voucher must have balanced account postings and a party posting.
+    $nativeLedgerSum = [decimal]0
+    $partyPost = $false
+    foreach ($row in $ledgerRows) {
+        $nativeLedgerSum += [decimal]$row.Value1
+        if ([int]$row.MasterCode1 -eq [int]$Header.MasterCode1 -and
+            [math]::Abs([math]::Abs([decimal]$row.Value1)-$nativeNet) -le [decimal]0.02) { $partyPost = $true }
+    }
+    $ledgerOK = ($ledgerRows.Count -ge 2 -and $partyPost -and [math]::Abs($nativeLedgerSum) -le [decimal]0.02)
+    if (-not $itemsOK) { [void]$reasons.Add('Native item identity, quantity, rate or gross amount does not match the local payload.') }
+    if (-not $sundriesOK) { [void]$reasons.Add('Native Discount bill sundry name/amount differs, or unsupported sundries exist.') }
+    if (-not $amountOK) { [void]$reasons.Add('Native header net amount does not equal gross minus Discount.') }
+    if (-not $ledgerOK) { [void]$reasons.Add('Native account postings are not confirmed balanced.') }
+    return @{
+        success=$true; complete=($reasons.Count -eq 0); vchCode=$code; vchNo=$number
+        actualParty=$party; actualSeries=$nativeSeries; voucherDate=(Get-OfflineSyncDateKey -Value $Header.Date)
+        expectedItemCount=$expectedItems.Count; actualItemCount=$items.Count
+        expectedSundryCount=$expectedBS.Count; actualSundryCount=$sundries.Count
+        itemsMatch=$itemsOK; headerAmountMatches=$amountOK; detailAmountMatches=$sundriesOK
+        expectedTotal=[double]$expectedNet; headerAmount=[double]$nativeNet; detailTotal=[double]$nativeNet
+        detailReadable=$true; headerFound=$true; verifiedBy='C64_NATIVE_TRAN2_READONLY'
+        reasons=@($reasons.ToArray())
+    }
+}
+
+# C74 native gift test-company verifier. Read-only and strict: no partial credit.
+# Expected posting proven by native Sale 14259 / Tran2 + Tran3 (23 Nov 2026).
+function Test-OfflineC74GiftSaleIntegrity {
+    param($Connection,$Header,$ExpectedPayload,[string]$VoucherDate,[string]$ExpectedSeries)
+    $reasons=New-Object System.Collections.ArrayList
+    $code=[int]$Header.VchCode
+    $no=([string]$Header.VchNo).Trim()
+    $party=Get-OfflineSyncMasterName -Connection $Connection -IsSqlServer $true -Code ([int]$Header.MasterCode1)
+    $series=Normalize-OfflineSyncSeriesName -Value (
+        Get-OfflineSyncMasterName -Connection $Connection -IsSqlServer $true -Code ([int]$Header.VchSeriesCode)
+    ) -VchType 9
+    $expectedSeriesName=Normalize-OfflineSyncSeriesName -Value $ExpectedSeries -VchType 9
+    if (-not $party.Equals((([string]$ExpectedPayload.party).Trim()),[System.StringComparison]::OrdinalIgnoreCase)) {
+        [void]$reasons.Add('Party mismatch.')
+    }
+    if ($series -ine $expectedSeriesName -or $expectedSeriesName.Length -eq 0) {
+        [void]$reasons.Add('Series mismatch.')
+    }
+    if ((Get-OfflineSyncDateKey -Value $Header.Date) -ne (Get-OfflineSyncDateKey -Value $VoucherDate)) {
+        [void]$reasons.Add('Voucher date mismatch.')
+    }
+    $bs=@($ExpectedPayload.billSundries | Where-Object { $null -ne $_ -and [math]::Abs([decimal]$_.amount) -gt [decimal]0.005 })
+    $expectedItems=@($ExpectedPayload.items | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.itemName) })
+    [decimal]$gross=0; [decimal]$gift=0
+    if ($bs.Count -ne 1 -or ([string]$bs[0].name).Trim() -ine 'GIFT VOUCHER') {
+        [void]$reasons.Add('Not exactly one GIFT VOUCHER Bill Sundry.')
+    } else { $gift=[math]::Abs([decimal]$bs[0].amount) }
+    $detail=@(Get-OfflineC64SqlRows -Connection $Connection -Sql @'
+SELECT T.RecType,T.SrNo,T.MasterCode1,T.Value1,T.Value2,T.Value3,T.D2,T.D5,M.Name AS MasterName
+FROM Tran2 T LEFT JOIN Master1 M ON M.Code=T.MasterCode1
+WHERE T.VchType=9 AND T.VchCode=@Code AND T.RecType IN (1,2,3)
+ORDER BY T.RecType,T.SrNo
+'@ -Parameters @{Code=$code})
+    $nativeItems=@($detail | Where-Object { [int]$_.RecType -eq 2 })
+    $nativeSundries=@($detail | Where-Object { [int]$_.RecType -eq 3 })
+    $ledgers=@($detail | Where-Object { [int]$_.RecType -eq 1 })
+    $itemsOK=($expectedItems.Count -gt 0 -and $expectedItems.Count -eq $nativeItems.Count)
+    $seen=@{}
+    $expectedSalesAcc=''
+    foreach($item in $expectedItems){
+        $matches=@($nativeItems | Where-Object { [int]$_.SrNo -eq [int]$item.srNo })
+        $match=$null; if ($matches.Count -eq 1){$match=$matches[0]}
+        $expectedCode=0;try{$expectedCode=[int]$item.itemCode}catch{}
+        $expectAlt=[decimal]$item.altQty
+        if ($expectAlt -le 0 -and ([string]$item.unit).Trim() -eq ([string]$item.altUnit).Trim()) { $expectAlt=[decimal]$item.qty }
+        $cf=0; $af=0; try{$cf=[decimal]$item.conFactor}catch{}; try{$af=[decimal]$item.altQtyConFactor}catch{}
+        if ($null -eq $match -or $seen.ContainsKey([string]$item.srNo) -or $expectedCode -le 0 -or
+            $cf -notin @(0,1) -or $af -notin @(0,1) -or
+            [int]$match.MasterCode1 -ne $expectedCode -or
+            -not ([string]$match.MasterName).Trim().Equals(([string]$item.itemName).Trim(),[System.StringComparison]::OrdinalIgnoreCase) -or
+            [math]::Abs([math]::Abs([decimal]$match.Value1)-[decimal]$item.qty) -gt [decimal]0.0001 -or
+            [math]::Abs([math]::Abs([decimal]$match.Value2)-$expectAlt) -gt [decimal]0.0001 -or
+            [math]::Abs([decimal]$match.D2-[decimal]$item.price) -gt [decimal]0.02 -or
+            [math]::Abs([decimal]$match.D5-[decimal]$item.amount) -gt [decimal]0.02 -or
+            [math]::Abs([decimal]$match.Value3+[decimal]$item.amount) -gt [decimal]0.02) {
+            $itemsOK=$false
+        }
+        $seen[[string]$item.srNo]=$true
+        $gross += [decimal]$item.amount
+        $salesName=([string]$item.salesAccount).Trim()
+        if ($salesName.Length -eq 0) {$salesName='Sales'}
+        if ($expectedSalesAcc.Length -eq 0){$expectedSalesAcc=$salesName}
+        elseif ($expectedSalesAcc -ine $salesName){$itemsOK=$false}
+    }
+    $gross=[math]::Round($gross,2,[System.MidpointRounding]::AwayFromZero)
+    $gift=[math]::Round($gift,2,[System.MidpointRounding]::AwayFromZero)
+    $net=$gross-$gift
+    if (-not $itemsOK) { [void]$reasons.Add('Native items/units/qty/rate/gross do not match local payload.') }
+    if ($nativeSundries.Count -ne 1 -or $bs.Count -ne 1) {
+        [void]$reasons.Add('Native Bill Sundry row count mismatch.')
+    } elseif ([int]$nativeSundries[0].MasterCode1 -ne 2931 -or
+        [int]$nativeSundries[0].SrNo -ne [int]$bs[0].srNo -or
+        [math]::Abs([decimal]$nativeSundries[0].Value3-$gift) -gt [decimal]0.02 -or
+        [math]::Abs([decimal]$nativeSundries[0].Value1) -gt [decimal]0.02 -or
+        [math]::Abs([decimal]$nativeSundries[0].Value2) -gt [decimal]0.02) {
+        [void]$reasons.Add('Native GIFT VOUCHER master, sign or amount mismatch.')
+    }
+    $nativeNet=[math]::Abs([decimal]$Header.VchAmtBaseCur)
+    if ($net -le 0 -or [math]::Abs($nativeNet-$net) -gt [decimal]0.02) {
+        [void]$reasons.Add('Native header net does not equal gross minus gift.')
+    }
+    # Three exact signed native ledger entries, no accidental extra accounts.
+    $partyRows=@($ledgers | Where-Object { [int]$_.MasterCode1 -eq [int]$Header.MasterCode1 })
+    $giftRows=@($ledgers | Where-Object { [int]$_.MasterCode1 -eq 2930 })
+    $salesRows=@($ledgers | Where-Object { [int]$_.MasterCode1 -ne 2930 -and [int]$_.MasterCode1 -ne [int]$Header.MasterCode1 })
+    $ledgerOK=($ledgers.Count -eq 3 -and $partyRows.Count -eq 1 -and $giftRows.Count -eq 1 -and $salesRows.Count -eq 1)
+    if ($ledgerOK) {
+        $ledgerOK=([math]::Abs([decimal]$partyRows[0].Value1+$gross) -le [decimal]0.02 -and
+            [math]::Abs([decimal]$giftRows[0].Value1-$gift) -le [decimal]0.02 -and
+            [math]::Abs([decimal]$salesRows[0].Value1-$net) -le [decimal]0.02 -and
+            [math]::Abs(([decimal]$partyRows[0].Value1+[decimal]$giftRows[0].Value1+[decimal]$salesRows[0].Value1)) -le [decimal]0.02 -and
+            ([string]$salesRows[0].MasterName).Trim().Equals($expectedSalesAcc,[System.StringComparison]::OrdinalIgnoreCase))
+    }
+    if (-not $ledgerOK) { [void]$reasons.Add('Native party/gross, Sales/net or GIFT expense postings do not match.') }
+    $refRows=@(Get-OfflineC64SqlRows -Connection $Connection -Sql @'
+SELECT RecType,MasterCode1,Method,TranType,RefCode,[No] AS RefNo,Value1,Status
+FROM Tran3 WHERE VchType=9 AND VchCode=@Code
+'@ -Parameters @{Code=$code})
+    $refOK=($refRows.Count -eq 1)
+    if ($refOK) {
+        $ref=$refRows[0]
+        $refOK=([int]$ref.RecType -eq 1 -and [int]$ref.MasterCode1 -eq [int]$Header.MasterCode1 -and
+            [int]$ref.Method -eq 1 -and [int]$ref.TranType -eq 0 -and
+            [int]$ref.RefCode -gt 0 -and [int]$ref.Status -eq 2 -and
+            ([string]$ref.RefNo).Trim().Equals($no,[System.StringComparison]::OrdinalIgnoreCase) -and
+            [math]::Abs([decimal]$ref.Value1+$gross) -le [decimal]0.02)
+    }
+    if (-not $refOK) { [void]$reasons.Add('Native gross customer New Reference (Tran3) mismatch.') }
+    return @{
+        success=$true; complete=($reasons.Count -eq 0); vchCode=$code; vchNo=$no
+        actualParty=$party; actualSeries=$series; voucherDate=(Get-OfflineSyncDateKey -Value $Header.Date)
+        expectedItemCount=$expectedItems.Count;actualItemCount=$nativeItems.Count
+        expectedSundryCount=$bs.Count;actualSundryCount=$nativeSundries.Count
+        itemsMatch=$itemsOK;headerAmountMatches=([math]::Abs($nativeNet-$net) -le [decimal]0.02)
+        detailAmountMatches=($nativeSundries.Count -eq 1);expectedTotal=[double]$net
+        headerAmount=[double]$nativeNet;detailTotal=[double]$nativeNet
+        detailReadable=$true;headerFound=$true;verifiedBy='C74_NATIVE_TRAN2_TRAN3_READONLY'
+        reasons=@($reasons.ToArray())
+    }
+}
+
+function Test-OfflineC64ScopedNativeUniqueness {
+    param($Connection, $Header, [string]$LocalId, [string]$InstanceId, [string]$CompanyCode,[bool]$IsSqlServer=$true)
+    $sameVoucherCount=Invoke-OfflineSyncQuerySingle -Connection $Connection -IsSqlServer $IsSqlServer -Sql @"
+SELECT COUNT(*) AS [Total] FROM [Tran1]
+WHERE [VchType]=9 AND [VchSeriesCode]=@Series AND LTRIM(RTRIM([VchNo]))=@No
+"@ -Parameters @{Series=[int]$Header.VchSeriesCode; No=([string]$Header.VchNo).Trim()}
+    if ([int]$sameVoucherCount.Total -ne 1) { return $false }
+    $claims=Invoke-OfflineSyncQuerySingle -Connection $Connection -IsSqlServer $IsSqlServer -Sql @"
+SELECT COUNT(*) AS [Total] FROM [BusyCloudOfflineVoucherSync]
+WHERE [InstanceId]=@Instance AND [CompanyCode]=@Company AND [LocalId]<>@Local
+  AND [Status]='SYNCED' AND [FinalVchCode]=@Code
+"@ -Parameters @{Instance=$InstanceId;Company=$CompanyCode;Local=$LocalId;Code=[int]$Header.VchCode}
+    return ([int]$claims.Total -eq 0)
+}
+
+function Set-OfflineC64ReconciledWithLedgerLock {
+    param($Connection, [string]$LocalId, [string]$InstanceId, [string]$CompanyCode, [int]$VchCode, [string]$VchNo)
+    # Serializes claims within the existing ledger table, no schema changes.
+    $tx=$Connection.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+    try {
+        $check=New-OfflineSyncDbCommand -Connection $Connection -IsSqlServer $true -Sql @"
+SELECT COUNT(*) AS [Total] FROM [BusyCloudOfflineVoucherSync] WITH (TABLOCKX, HOLDLOCK)
+WHERE [InstanceId]=@Instance AND [CompanyCode]=@Company AND [LocalId]<>@Local
+  AND [Status]='SYNCED' AND [FinalVchCode]=@Code
+"@ -Parameters @{Instance=$InstanceId;Company=$CompanyCode;Local=$LocalId;Code=$VchCode}
+        $check.Transaction=$tx
+        try { $claimedCount=[int]$check.ExecuteScalar() } finally { $check.Dispose() }
+        if ($claimedCount -ne 0) { $tx.Rollback(); return $false }
+        $update=New-OfflineSyncDbCommand -Connection $Connection -IsSqlServer $true -Sql @"
+UPDATE [BusyCloudOfflineVoucherSync]
+SET [Status]='SYNCED',[Phase]='COMPLETED',[FinalVchNo]=@No,[FinalVchCode]=@Code,
+    [ErrorMessage]=@Message,[CanRetry]=0,[ProcessingToken]=NULL,
+    [UpdatedAt]=@UpdatedAt,[SyncedAt]=@UpdatedAt
+WHERE [InstanceId]=@Instance AND [CompanyCode]=@Company AND [LocalId]=@Local
+  AND [Status]='REVIEW_REQUIRED' AND [VchType]=9
+"@ -Parameters @{Instance=$InstanceId;Company=$CompanyCode;Local=$LocalId;Code=$VchCode;No=$VchNo;Message='C64 native SQL item, Discount and accounting reconciliation confirmed.';UpdatedAt=(Get-Date)}
+        $update.Transaction=$tx
+        try { $affected=[int]$update.ExecuteNonQuery() } finally { $update.Dispose() }
+        if ($affected -ne 1) { $tx.Rollback(); return $false }
+        $tx.Commit()
+        return $true
+    }
+    catch { try { $tx.Rollback() } catch {}; throw }
+    finally { $tx.Dispose() }
+}
+
+# C86 read-only SQL native verifier. The pilot NEVER uses generic integrity approval.
+function Test-OfflineC86LcServiceSaleIntegrity {
+    param($Connection,$Header,$ExpectedPayload,[string]$VoucherDate,[string]$ExpectedSeries)
+
+    # C122 candidate: make the READBACK verifier payload-driven while keeping
+    # the existing C86 pre-save pilot restrictions unchanged elsewhere.
+    # This function still performs READ-ONLY SQL against native BUSY tables.
+    $reasons=New-Object System.Collections.ArrayList
+    $code=[int]$Header.VchCode
+    $no=([string]$Header.VchNo).Trim()
+
+    $expectedPartyName=([string]$ExpectedPayload.party).Trim()
+    $actualParty=Get-OfflineSyncMasterName -Connection $Connection -IsSqlServer $true -Code ([int]$Header.MasterCode1)
+    if ([string]::IsNullOrWhiteSpace($expectedPartyName) -or
+        [string]::IsNullOrWhiteSpace($actualParty) -or
+        $actualParty -ine $expectedPartyName) {
+        [void]$reasons.Add('Native customer does not match the expected payload customer.')
+    }
+    $expectedPartyCode=[int]$Header.MasterCode1
+
+    $series=Normalize-OfflineSyncSeriesName -Value (
+        Get-OfflineSyncMasterName -Connection $Connection -IsSqlServer $true -Code ([int]$Header.VchSeriesCode)
+    ) -VchType 9
+    $expectedSeriesName=Normalize-OfflineSyncSeriesName -Value $ExpectedSeries -VchType 9
+    if ([string]::IsNullOrWhiteSpace($expectedSeriesName) -or
+        $series -ine $expectedSeriesName -or $series -ine 'TAX_OTHERS') {
+        [void]$reasons.Add('Native voucher series mismatch.')
+    }
+    if ((Get-OfflineSyncDateKey -Value $Header.Date) -ne (Get-OfflineSyncDateKey -Value $VoucherDate)) {
+        [void]$reasons.Add('Native voucher date mismatch.')
+    }
+    if (([string]$ExpectedPayload.saleType).Trim() -ine 'Services') {
+        [void]$reasons.Add('Payload sale type is not Services.')
+    }
+
+    $bs=@($ExpectedPayload.billSundries | Where-Object { $null -ne $_ })
+    $expectedItems=@($ExpectedPayload.items | Where-Object {
+        $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.itemName)
+    })
+    if ($bs.Count -ne 1 -or ([string]$bs[0].name).Trim() -ine 'LC Chargers') {
+        [void]$reasons.Add('Payload does not contain exactly one LC Chargers sundry.')
+    }
+    if ($expectedItems.Count -lt 1) {
+        [void]$reasons.Add('Payload contains no valid Sale item rows.')
+    }
+
+    foreach($expected in $expectedItems) {
+        $suppliedIncome=([string]$expected.salesAccount).Trim()
+        if ($suppliedIncome.Length -gt 0 -and
+            $suppliedIncome -ine 'Sales' -and
+            $suppliedIncome -ine 'Service Charges Receipts') {
+            [void]$reasons.Add('Payload has an unexpected income-account field.')
+        }
+    }
+
+    [decimal]$gross=0
+    foreach($expected in $expectedItems) {
+        $gross += [decimal]$expected.amount
+    }
+    $gross=[decimal]::Round($gross,2,[System.MidpointRounding]::AwayFromZero)
+
+    [decimal]$charge=0
+    if ($bs.Count -eq 1) {
+        $charge=[decimal]::Round([decimal]$bs[0].amount,2,[System.MidpointRounding]::AwayFromZero)
+    }
+    $net=$gross+$charge
+    if ($gross -le 0 -or $charge -le 0) {
+        [void]$reasons.Add('Expected gross/LC amounts are invalid.')
+    }
+
+    $detail=@(Get-OfflineC64SqlRows -Connection $Connection -Sql @'
+SELECT T.RecType,T.SrNo,T.MasterCode1,T.Value1,T.Value2,T.Value3,T.D2,T.D5,M.Name AS MasterName
+FROM dbo.Tran2 T LEFT JOIN dbo.Master1 M ON M.Code=T.MasterCode1
+WHERE T.VchType=9 AND T.VchCode=@Code AND T.RecType IN (1,2,3)
+ORDER BY T.RecType,T.SrNo
+'@ -Parameters @{Code=$code})
+
+    $items=@($detail | Where-Object { [int]$_.RecType -eq 2 })
+    $sundries=@($detail | Where-Object { [int]$_.RecType -eq 3 })
+    $ledgers=@($detail | Where-Object { [int]$_.RecType -eq 1 })
+
+    $itemsOK=($items.Count -eq $expectedItems.Count -and $expectedItems.Count -gt 0)
+    if ($itemsOK) {
+        foreach($expected in $expectedItems) {
+            $expectedSr=[int]$expected.srNo
+            $nativeRows=@($items | Where-Object { [int]$_.SrNo -eq $expectedSr })
+            if ($nativeRows.Count -ne 1) { $itemsOK=$false; break }
+
+            $native=$nativeRows[0]
+            $expectedItemCode=[int]$expected.itemCode
+            $expectedItemName=([string]$expected.itemName).Trim()
+            [decimal]$expectedQty=[decimal]$expected.qty
+            [decimal]$expectedAlt=[decimal]$expected.altQty
+            if ($expectedAlt -le 0 -and ([string]$expected.unit).Trim() -eq ([string]$expected.altUnit).Trim()) {
+                $expectedAlt=$expectedQty
+            }
+            [decimal]$expectedRate=[decimal]$expected.price
+            [decimal]$expectedGross=[decimal]::Round([decimal]$expected.amount,2,[System.MidpointRounding]::AwayFromZero)
+
+            $rowOK=($expectedItemCode -gt 0 -and
+                [int]$native.MasterCode1 -eq $expectedItemCode -and
+                ([string]$native.MasterName).Trim() -ieq $expectedItemName -and
+                [math]::Abs([decimal]$native.Value1+$expectedQty) -le [decimal]0.0001 -and
+                [math]::Abs([decimal]$native.Value2+$expectedAlt) -le [decimal]0.0001 -and
+                [math]::Abs([decimal]$native.D2-$expectedRate) -le [decimal]0.02 -and
+                [math]::Abs([decimal]$native.D5-$expectedGross) -le [decimal]0.02 -and
+                [math]::Abs([decimal]$native.Value3+$expectedGross) -le [decimal]0.02)
+            if (-not $rowOK) { $itemsOK=$false; break }
+        }
+    }
+    if (-not $itemsOK) {
+        [void]$reasons.Add('Native item identity, quantity, rate, gross or item-net parity mismatch.')
+    }
+
+    $sundriesOK=($sundries.Count -eq 1 -and $bs.Count -eq 1)
+    if ($sundriesOK) {
+        $native=$sundries[0]
+        $sundriesOK=([int]$native.SrNo -eq 1 -and [int]$native.MasterCode1 -eq 1630 -and
+            [math]::Abs([decimal]$native.Value1) -le [decimal]0.02 -and
+            [math]::Abs([decimal]$native.Value2) -le [decimal]0.02 -and
+            [math]::Abs([decimal]$native.Value3-$charge) -le [decimal]0.02)
+    }
+    if (-not $sundriesOK) { [void]$reasons.Add('Native LC Chargers (1630) row mismatch.') }
+
+    $headerOK=($net -gt 0 -and
+        [math]::Abs([decimal]$Header.VchAmtBaseCur-$net) -le [decimal]0.02)
+    if (-not $headerOK) { [void]$reasons.Add('Header does not equal item gross plus LC Chargers.') }
+
+    # Current verified C86 accounting still requires Service Charges Receipts (1088).
+    # C122 deliberately does NOT generalize that accounting decision.
+    $ledgerOK=($ledgers.Count -eq 2 -and $expectedPartyCode -gt 0)
+    if ($ledgerOK) {
+        $partyRows=@($ledgers | Where-Object { [int]$_.MasterCode1 -eq $expectedPartyCode })
+        $incomeRows=@($ledgers | Where-Object { [int]$_.MasterCode1 -eq 1088 })
+        $ledgerOK=($partyRows.Count -eq 1 -and $incomeRows.Count -eq 1)
+        if ($ledgerOK) {
+            $ledgerOK=([math]::Abs([decimal]$partyRows[0].Value1+$net) -le [decimal]0.02 -and
+                [math]::Abs([decimal]$incomeRows[0].Value1-$net) -le [decimal]0.02)
+        }
+    }
+    if (-not $ledgerOK) {
+        [void]$reasons.Add('Customer -total and Service Charges Receipts +total ledger parity mismatch.')
+    }
+
+    $refs=@(Get-OfflineC64SqlRows -Connection $Connection -Sql @'
+SELECT RecType,MasterCode1,Method,TranType,RefCode,[No] AS RefNo,Value1,Status,[Date],DueDate
+FROM dbo.Tran3 WHERE VchType=9 AND VchCode=@Code
+'@ -Parameters @{Code=$code})
+
+    $refOK=($refs.Count -eq 1 -and $expectedPartyCode -gt 0)
+    if ($refOK) {
+        $r=$refs[0]
+        $refOK=([int]$r.RecType -eq 1 -and [int]$r.MasterCode1 -eq $expectedPartyCode -and
+            [int]$r.Method -eq 1 -and [int]$r.TranType -eq 0 -and
+            [int]$r.RefCode -gt 0 -and [int]$r.Status -eq 2 -and
+            ([string]$r.RefNo).Trim() -ieq $no -and
+            (Get-OfflineSyncDateKey -Value $r.Date) -eq (Get-OfflineSyncDateKey -Value $VoucherDate) -and
+            (Get-OfflineSyncDateKey -Value $r.DueDate) -eq (Get-OfflineSyncDateKey -Value $VoucherDate) -and
+            [math]::Abs([decimal]$r.Value1+$net) -le [decimal]0.02)
+    }
+    if (-not $refOK) { [void]$reasons.Add('Native customer New Reference amount/identity mismatch.') }
+
+    return @{
+        success=$true;complete=($reasons.Count -eq 0);vchCode=$code;vchNo=$no
+        actualParty=$actualParty;actualSeries=$series;voucherDate=(Get-OfflineSyncDateKey -Value $Header.Date)
+        expectedItemCount=$expectedItems.Count;actualItemCount=$items.Count
+        expectedSundryCount=$bs.Count;actualSundryCount=$sundries.Count
+        itemsMatch=$itemsOK;headerAmountMatches=$headerOK;detailAmountMatches=$sundriesOK
+        expectedTotal=[double]$net;headerAmount=[double]$Header.VchAmtBaseCur
+        detailTotal=[double]$net;detailReadable=$true;headerFound=$true
+        verifiedBy='C122_LC_SERVICES_DYNAMIC_NATIVE_TRAN2_TRAN3_READONLY'
+        reasons=@($reasons)
+    }
+}
+
+
+# C143 exact three-sundry native SQL verification. Any mismatch -> manual review.
+#requires -Version 5.1
+# C152: A reusable PURE readback comparator for the C151 additive planner.
+# This file does not connect to SQL/COM, install a module, save vouchers, or
+# make any plan write-authorized. A caller must gather native rows independently.
+# All comparisons are scoped to flat additive Services Sales with an approved
+# consolidated Service Charges Receipts profile; no tax, discounts, settlements.
+
+function ConvertTo-C152ReadbackDecimal {
+    param($Value, [string]$Field)
+    if ($null -eq $Value) { throw ('C152 missing native amount: ' + $Field) }
+    $raw = [string]$Value
+    if ($raw -cnotmatch '\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]{1,4})?\z') {
+        throw ('C152 noncanonical native amount: ' + $Field)
+    }
+    return [decimal]::Parse($raw, [System.Globalization.NumberStyles]::AllowLeadingSign -bor [System.Globalization.NumberStyles]::AllowDecimalPoint, [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Test-C152NativeAdditiveSaleSnapshot {
+    param($Plan, $Native, [string]$ExpectedVoucherNo, [string]$ExpectedDate, [string]$ExpectedSeries = 'TAX_OTHERS')
+
+    # This function is a comparator, not a source of write permission.
+    if ($null -eq $Plan -or [string]$Plan.Profile -cne 'C151_FLAT_ADDITIVE_CONSOLIDATED_PREVIEW' -or
+        [bool]$Plan.NativeWriteAuthorized -or $null -eq $Native) {
+        throw 'C152 expects an unapproved C151 preview plan and a native snapshot.'
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedVoucherNo) -or [string]::IsNullOrWhiteSpace($ExpectedDate)) {
+        throw 'C152 exact voucher identity required.'
+    }
+    $issues = New-Object System.Collections.ArrayList
+    $headers = @($Native.Headers | Where-Object { $null -ne $_ })
+    if ($headers.Count -ne 1) {
+        [void]$issues.Add('Expected exactly one native Sales header.')
+    } else {
+        $h = $headers[0]
+        if ([int]$h.VchType -ne 9 -or ([string]$h.VchNo).Trim() -cne $ExpectedVoucherNo -or
+            ([string]$h.Date).Trim() -cne $ExpectedDate -or
+            ([string]$h.Series).Trim() -cne $ExpectedSeries -or
+            [int]$h.MasterCode1 -ne [int]$Plan.PartyCode) {
+            [void]$issues.Add('Native header identity, date, series or party mismatch.')
+        }
+        if ([math]::Abs((ConvertTo-C152ReadbackDecimal $h.VchAmtBaseCur 'header amount') - [decimal]$Plan.Net) -gt [decimal]0.02) {
+            [void]$issues.Add('Native header amount mismatch.')
+        }
+    }
+
+    $items = @($Native.Items | Where-Object { $null -ne $_ })
+    $expectedItems = @($Plan.Items | Where-Object { $null -ne $_ })
+    if ($items.Count -ne $expectedItems.Count) {
+        [void]$issues.Add('Native item row count mismatch.')
+    }
+    foreach ($expected in $expectedItems) {
+        $sr = [int]$expected.SrNo
+        $rows = @($items | Where-Object { [int]$_.SrNo -eq $sr })
+        if ($rows.Count -ne 1) { [void]$issues.Add(('Native item SrNo missing or duplicated: ' + $sr)); continue }
+        $r = $rows[0]
+        if ([int]$r.MasterCode1 -ne [int]$expected.Code -or
+            [math]::Abs((ConvertTo-C152ReadbackDecimal $r.Value1 ('item qty ' + $sr)) + [decimal]$expected.Qty) -gt [decimal]0.0001 -or
+            [math]::Abs((ConvertTo-C152ReadbackDecimal $r.Value3 ('item value ' + $sr)) + [decimal]$expected.Gross) -gt [decimal]0.02 -or
+            [math]::Abs((ConvertTo-C152ReadbackDecimal $r.D5 ('item D5 ' + $sr)) - [decimal]$expected.Gross) -gt [decimal]0.02) {
+            [void]$issues.Add(('Native item amount/code mismatch: SrNo ' + $sr))
+        }
+    }
+
+    $sundries = @($Native.Sundries | Where-Object { $null -ne $_ })
+    $expectedSundries = @($Plan.Sundries | Where-Object { $null -ne $_ })
+    if ($sundries.Count -ne $expectedSundries.Count) {
+        [void]$issues.Add('Native sundry row count mismatch.')
+    }
+    foreach ($expected in $expectedSundries) {
+        $sr = [int]$expected.SrNo
+        $rows = @($sundries | Where-Object { [int]$_.SrNo -eq $sr })
+        if ($rows.Count -ne 1) { [void]$issues.Add(('Native sundry SrNo missing or duplicated: ' + $sr)); continue }
+        $r = $rows[0]
+        if ([int]$r.MasterCode1 -ne [int]$expected.Code -or
+            [math]::Abs((ConvertTo-C152ReadbackDecimal $r.Value3 ('sundry amount ' + $sr)) - [decimal]$expected.Amount) -gt [decimal]0.02 -or
+            [math]::Abs((ConvertTo-C152ReadbackDecimal $r.Value1 ('sundry Value1 ' + $sr))) -gt [decimal]0.02 -or
+            [math]::Abs((ConvertTo-C152ReadbackDecimal $r.Value2 ('sundry Value2 ' + $sr))) -gt [decimal]0.02) {
+            [void]$issues.Add(('Native sundry code/amount mismatch: SrNo ' + $sr))
+        }
+    }
+
+    $accounts = @($Native.Accounts | Where-Object { $null -ne $_ })
+    if ($accounts.Count -ne 2) { [void]$issues.Add('Expected exactly two consolidated native accounting entries.') }
+    $partyRows = @($accounts | Where-Object { [int]$_.MasterCode1 -eq [int]$Plan.PartyCode })
+    $incomeRows = @($accounts | Where-Object { [int]$_.MasterCode1 -eq [int]$Plan.IncomeCode })
+    if ($partyRows.Count -ne 1 -or $incomeRows.Count -ne 1 -or [int]$Plan.PartyCode -eq [int]$Plan.IncomeCode) {
+        [void]$issues.Add('Native customer/income accounts missing or repeated.')
+    } else {
+        if ([math]::Abs((ConvertTo-C152ReadbackDecimal $partyRows[0].Value1 'customer ledger') + [decimal]$Plan.Net) -gt [decimal]0.02 -or
+            [math]::Abs((ConvertTo-C152ReadbackDecimal $incomeRows[0].Value1 'income ledger') - [decimal]$Plan.Net) -gt [decimal]0.02) {
+            [void]$issues.Add('Native customer or income amount mismatch.')
+        }
+    }
+
+    $refs = @($Native.References | Where-Object { $null -ne $_ })
+    if ($refs.Count -ne 1) { [void]$issues.Add('Expected exactly one native New Reference.') }
+    else {
+        $r = $refs[0]
+        if ([int]$r.RecType -ne 1 -or [int]$r.MasterCode1 -ne [int]$Plan.PartyCode -or
+            [int]$r.Method -ne 1 -or [int]$r.TranType -ne 0 -or
+            ([string]$r.RefNo).Trim() -cne $ExpectedVoucherNo -or
+            ([string]$r.Date).Trim() -cne $ExpectedDate -or
+            [math]::Abs((ConvertTo-C152ReadbackDecimal $r.Value1 'bill reference') + [decimal]$Plan.Net) -gt [decimal]0.02) {
+            [void]$issues.Add('Native New Reference mismatch.')
+        }
+    }
+    $reasons = @($issues.ToArray())
+    return [pscustomobject]@{
+        Complete = ($reasons.Count -eq 0)
+        Reasons = $reasons
+        VerifiedBy = 'C152_NATIVE_SNAPSHOT_COMPARATOR_PREVIEW_ONLY'
+        NativeWriteAuthorized = $false
+        ExpectedAmount = [decimal]$Plan.Net
+        ExpectedItemRows = $expectedItems.Count
+        ExpectedSundryRows = $expectedSundries.Count
+    }
+}
+
+
+# C153: Assemble the independently read native header/Tran2/Tran3 into a C152
+# snapshot and COMPARE every expected row. This is READ-ONLY and fail-closed.
+function Test-OfflineC153GeneralizedSaleIntegrity {
+    param($Connection,$Header,$ExpectedPayload,[string]$VoucherDate,
+          [string]$ExpectedSeries,$ExpectedPlan=$null)
+    $problems=New-Object System.Collections.ArrayList
+    if ($null -eq $Header -or $null -eq $Connection -or
+        ([string]$ExpectedPayload.narration).Trim() -cne 'C153-BILL-SUNDRY-TEST' -or
+        (-not (Test-C153StartupGate)) -or
+        ([string]$Connection.Database) -cne 'BusyComp0005_db12026') {
+        return @{success=$true;complete=$false;detailReadable=$false;
+            verifiedBy='C153_DISABLED_OR_WRONG_DB';reasons=@('C153 native readback scope or gate mismatch.')}
+    }
+    $code=[int]$Header.VchCode
+    if($code -le 0){throw 'C153 native voucher code missing.'}
+    $plan=$ExpectedPlan
+    if($null -eq $plan){
+        $items=@($ExpectedPayload.items | Where-Object {$null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.itemName)})
+        $catalog=Get-C151TrustedCatalogFromFiscalSql -InstanceId 'instance_2' -CompanyCode 'Comp0005' `
+            -PartyName ([string]$ExpectedPayload.party) `
+            -ItemCodes @($items | ForEach-Object { [int]$_.itemCode })
+        $plan=New-C151GeneralizedAdditiveSalePlan -Data $ExpectedPayload -Catalog $catalog
+    }
+    if ($null -eq $plan -or [bool]$plan.NativeWriteAuthorized -or
+        ([string]$plan.Profile) -cne 'C151_FLAT_ADDITIVE_CONSOLIDATED_PREVIEW') {
+        throw 'C153 expected plan does not come from the read-only C151 planner.'
+    }
+    $dateKey=Get-OfflineSyncDateKey -Value $VoucherDate
+    $actualDate=Get-OfflineSyncDateKey -Value $Header.Date
+    $storedSeries=Get-OfflineSyncMasterName -Connection $Connection -IsSqlServer $true `
+        -Code ([int]$Header.VchSeriesCode)
+    $series=Normalize-OfflineSyncSeriesName -Value $storedSeries -VchType 9
+    $wantSeries=Normalize-OfflineSyncSeriesName -Value $ExpectedSeries -VchType 9
+    if([string]::IsNullOrWhiteSpace($dateKey) -or [string]::IsNullOrWhiteSpace($actualDate) -or
+       [string]::IsNullOrWhiteSpace($series) -or $series -ine $wantSeries){
+       [void]$problems.Add('C153 native voucher date or series unreadable/mismatch.')
+    }
+    $detail=@(Get-OfflineC64SqlRows -Connection $Connection -Sql @'
+SELECT T.RecType,T.SrNo,T.MasterCode1,T.Value1,T.Value2,T.Value3,T.D5
+FROM dbo.Tran2 T WHERE T.VchType=9 AND T.VchCode=@Code AND T.RecType IN (1,2,3)
+ORDER BY T.RecType,T.SrNo
+'@ -Parameters @{Code=$code})
+    $refs=@(Get-OfflineC64SqlRows -Connection $Connection -Sql @'
+SELECT RecType,MasterCode1,Method,TranType,[No] AS RefNo,Value1,[Date]
+FROM dbo.Tran3 WHERE VchType=9 AND VchCode=@Code
+'@ -Parameters @{Code=$code})
+    $normalizedRefs=@(foreach($r in $refs){
+        [pscustomobject]@{RecType=$r.RecType;MasterCode1=$r.MasterCode1;
+            Method=$r.Method;TranType=$r.TranType;RefNo=$r.RefNo;Value1=$r.Value1;
+            Date=(Get-OfflineSyncDateKey -Value $r.Date)}
+    })
+    $native=[pscustomobject]@{
+        Headers=@([pscustomobject]@{VchType=9;VchNo=([string]$Header.VchNo).Trim();
+            Date=$actualDate;Series=$series;MasterCode1=$Header.MasterCode1;
+            VchAmtBaseCur=$Header.VchAmtBaseCur})
+        Items=@($detail | Where-Object { [int]$_.RecType -eq 2 })
+        Sundries=@($detail | Where-Object { [int]$_.RecType -eq 3 })
+        Accounts=@($detail | Where-Object { [int]$_.RecType -eq 1 })
+        References=$normalizedRefs
+    }
+    $check=Test-C152NativeAdditiveSaleSnapshot -Plan $plan -Native $native `
+        -ExpectedVoucherNo ([string]$Header.VchNo).Trim() -ExpectedDate $dateKey `
+        -ExpectedSeries $wantSeries
+    foreach($reason in @($check.Reasons)){[void]$problems.Add([string]$reason)}
+    $complete=($problems.Count -eq 0 -and [bool]$check.Complete)
+    return @{success=$true;complete=$complete;vchCode=$code;vchNo=([string]$Header.VchNo).Trim();
+        headerFound=$true;detailReadable=$true;expectedTotal=[double]$plan.Net;
+        headerAmount=[double]$Header.VchAmtBaseCur;
+        headerAmountMatches=([math]::Abs([decimal]$Header.VchAmtBaseCur-[decimal]$plan.Net) -le [decimal]0.02);
+        detailAmountMatches=([bool]$check.Complete);verifiedBy='C153_SQL_TRAN1_TRAN2_TRAN3_C152';
+        reasons=@($problems.ToArray())}
+}
+
+function Test-OfflineC143ConsolidatedSaleIntegrity {
+    param($Connection,$Header,$ExpectedPayload,[string]$VoucherDate,[string]$ExpectedSeries)
+    $issues=New-Object System.Collections.ArrayList
+    $shape=Get-C143TargetShape -Data $ExpectedPayload
+    if ([string]::IsNullOrWhiteSpace($shape)) {
+        return @{success=$true;complete=$false;reasons=@('C143 target shape mismatch.')}
+    }
+    $code=[int]$Header.VchCode; $no=([string]$Header.VchNo).Trim()
+    $expected=@{'LC CHARGERS'=1630;'OTHER CLEARING CHARGES'=1632;
+        'PAL'=1624;'SLSI CHARGES'=1637}
+    $rows=@($ExpectedPayload.billSundries | Where-Object { $null -ne $_ })
+    $itemsExpected=@($ExpectedPayload.items | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.itemName) })
+    [decimal]$gross=0; [decimal]$charges=0
+    foreach($item in $itemsExpected){$gross += [decimal]$item.amount}
+    foreach($row in $rows){$charges += [decimal]$row.amount}
+    $net=[decimal]::Round($gross+$charges,2,[System.MidpointRounding]::AwayFromZero)
+    if ($itemsExpected.Count -ne 1 -or $rows.Count -ne 3 -or $gross -ne [decimal]3419.49 -or
+        ($shape -ceq 'LOCAL_OTHER_PAL_SLSI' -and $charges -ne [decimal]211) -or
+        ($shape -ceq 'LIVE_LC_OTHER_PAL' -and $charges -ne [decimal]143)) {
+        [void]$issues.Add('C143 payload identity/amount mismatch.')
+    }
+    if ([math]::Abs([decimal]$Header.VchAmtBaseCur-$net) -gt [decimal]0.02) {
+        [void]$issues.Add('C143 native header total mismatch.')
+    }
+    if ((Get-OfflineSyncDateKey -Value $Header.Date) -ne (Get-OfflineSyncDateKey -Value $VoucherDate)) {
+        [void]$issues.Add('C143 native voucher date mismatch.')
+    }
+    $storedSeries=Get-OfflineSyncMasterName -Connection $Connection -IsSqlServer $true -Code ([int]$Header.VchSeriesCode)
+    $series=Normalize-OfflineSyncSeriesName -Value $storedSeries -VchType 9
+    $expectedSeries=Normalize-OfflineSyncSeriesName -Value $ExpectedSeries -VchType 9
+    if ($series -ine $expectedSeries -or $series -ine 'TAX_OTHERS') {
+        [void]$issues.Add('C143 native voucher series mismatch.')
+    }
+    $partyCode=[int]$Header.MasterCode1
+    $partyName=Get-OfflineSyncMasterName -Connection $Connection -IsSqlServer $true -Code $partyCode
+    if ($partyCode -ne 4212 -or $partyName -ine ([string]$ExpectedPayload.party).Trim()) {
+        [void]$issues.Add('C143 native party mismatch.')
+    }
+    $details=@(Get-OfflineC64SqlRows -Connection $Connection -Sql @'
+SELECT T.RecType,T.SrNo,T.MasterCode1,T.Value1,T.Value2,T.Value3,T.D2,T.D5,M.Name AS MasterName
+FROM dbo.Tran2 T LEFT JOIN dbo.Master1 M ON M.Code=T.MasterCode1
+WHERE T.VchType=9 AND T.VchCode=@Code AND T.RecType IN (1,2,3)
+ORDER BY T.RecType,T.SrNo
+'@ -Parameters @{Code=$code})
+    $nativeItems=@($details | Where-Object { [int]$_.RecType -eq 2 })
+    $nativeSundries=@($details | Where-Object { [int]$_.RecType -eq 3 })
+    $nativeAccounts=@($details | Where-Object { [int]$_.RecType -eq 1 })
+    if ($nativeItems.Count -ne 1 -or [int]$nativeItems[0].MasterCode1 -ne 1178 -or
+        [math]::Abs([decimal]$nativeItems[0].Value3+[decimal]3419.49) -gt [decimal]0.02 -or
+        [math]::Abs([decimal]$nativeItems[0].D5-[decimal]3419.49) -gt [decimal]0.02 -or
+        [math]::Abs([decimal]$nativeItems[0].Value1+[decimal]1) -gt [decimal]0.0001) {
+        [void]$issues.Add('C143 native item identity/quantity/gross mismatch.')
+    }
+    $sundryOK=($nativeSundries.Count -eq 3)
+    if ($sundryOK) {
+        foreach($row in $rows) {
+            $name=([string]$row.name).Trim().ToUpperInvariant()
+            $n=[int]$row.srNo
+            $matches=@($nativeSundries | Where-Object { [int]$_.SrNo -eq $n })
+            if ($matches.Count -ne 1 -or
+                [int]$matches[0].MasterCode1 -ne [int]$expected[$name] -or
+                [math]::Abs([decimal]$matches[0].Value3-[decimal]$row.amount) -gt [decimal]0.02 -or
+                [math]::Abs([decimal]$matches[0].Value1) -gt [decimal]0.02 -or
+                [math]::Abs([decimal]$matches[0].Value2) -gt [decimal]0.02) {
+                $sundryOK=$false; break
+            }
+        }
+    }
+    if (-not $sundryOK) { [void]$issues.Add('C143 native sundry count, codes, order or amounts mismatch.') }
+    $accountOK=($nativeAccounts.Count -eq 2)
+    if ($accountOK) {
+        $party=@($nativeAccounts | Where-Object { [int]$_.MasterCode1 -eq 4212 })
+        $income=@($nativeAccounts | Where-Object { [int]$_.MasterCode1 -eq 1088 })
+        $accountOK=($party.Count -eq 1 -and $income.Count -eq 1)
+        if ($accountOK) {
+            $accountOK=([math]::Abs([decimal]$party[0].Value1+$net) -le [decimal]0.02 -and
+                [math]::Abs([decimal]$income[0].Value1-$net) -le [decimal]0.02)
+        }
+    }
+    if (-not $accountOK) { [void]$issues.Add('C143 native customer/income ledger mismatch.') }
+    $refs=@(Get-OfflineC64SqlRows -Connection $Connection -Sql @'
+SELECT RecType,MasterCode1,Method,TranType,RefCode,[No] AS RefNo,Value1,Status,[Date],DueDate
+FROM dbo.Tran3 WHERE VchType=9 AND VchCode=@Code
+'@ -Parameters @{Code=$code})
+    $refOK=($refs.Count -eq 1)
+    if ($refOK) {
+        $r=$refs[0]
+        $refOK=([int]$r.RecType -eq 1 -and [int]$r.MasterCode1 -eq 4212 -and
+            [int]$r.Method -eq 1 -and [int]$r.TranType -eq 0 -and
+            ([string]$r.RefNo).Trim() -ieq $no -and
+            (Get-OfflineSyncDateKey -Value $r.Date) -eq (Get-OfflineSyncDateKey -Value $VoucherDate) -and
+            [math]::Abs([decimal]$r.Value1+$net) -le [decimal]0.02)
+    }
+    if (-not $refOK) { [void]$issues.Add('C143 native New Reference mismatch.') }
+    return @{success=$true;complete=($issues.Count -eq 0);vchCode=$code;vchNo=$no;
+        headerFound=$true;detailReadable=$true;expectedTotal=[double]$net;
+        headerAmount=[double]$Header.VchAmtBaseCur;
+        headerAmountMatches=([math]::Abs([decimal]$Header.VchAmtBaseCur-$net) -le [decimal]0.02);
+        detailAmountMatches=($sundryOK -and $accountOK -and $refOK);
+        verifiedBy='C143_EXACT_CLONE_NATIVE_TRAN2_TRAN3';reasons=@($issues)}
+}
+
+# C176: LOCAL Discount verification under an explicit test-only marker.
+# This adds Sales Type income-ledger and bill-by-bill identity checks to C64's
+# existing strict item, Discount and balanced-accounts native readback.
+# Never authorizes a COM save. Any uncertainty => incomplete / REVIEW_REQUIRED.
+function Test-OfflineC176DiscountIntegrity {
+    param($Connection, $Header, $ExpectedPayload, [string]$VoucherDate,
+          [string]$ExpectedSeries)
+
+    $base = Test-OfflineC64DiscountSaleIntegrity -Connection $Connection `
+        -Header $Header -ExpectedPayload $ExpectedPayload `
+        -VoucherDate $VoucherDate -ExpectedSeries $ExpectedSeries
+    $issues = New-Object System.Collections.ArrayList
+    foreach ($reason in @($base.reasons)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$reason)) { [void]$issues.Add([string]$reason) }
+    }
+
+    try {
+        $code = [int]$Header.VchCode
+        $net = [decimal]$base.expectedTotal
+        $sundries = @($ExpectedPayload.billSundries | Where-Object {
+            $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.name)
+        })
+        if ($sundries.Count -ne 1 -or
+            ([string]$sundries[0].name).Trim() -cne 'Discount' -or
+            [int]$sundries[0].masterCode -ne 1103) {
+            [void]$issues.Add('C176 test requires exactly one Discount MasterCode 1103.')
+        }
+        else {
+            $rate = [decimal]$sundries[0].percentVal
+            $gross = [decimal]0
+            foreach ($item in @($ExpectedPayload.items)) {
+                if ($null -ne $item -and -not [string]::IsNullOrWhiteSpace([string]$item.itemName)) {
+                    $gross += [decimal]$item.amount
+                }
+            }
+            $expectedDiscount = [decimal]::Round($gross * $rate / [decimal]100,
+                2,[System.MidpointRounding]::AwayFromZero)
+            if ($rate -le 0 -or $rate -gt 100 -or
+                [math]::Abs($expectedDiscount - [decimal]$sundries[0].amount) -gt [decimal]0.01) {
+                [void]$issues.Add('C176 native Discount rate/base/amount mismatch.')
+            }
+        }
+        $discountMasters=@(Get-OfflineC64SqlRows -Connection $Connection -Sql @'
+SELECT Code FROM dbo.Master1 WHERE Code=1103 AND MasterType=9
+AND LTRIM(RTRIM(Name))='Discount' AND I1=0 AND I2=1
+AND ISNULL(BlockedMaster,0)=0 AND ISNULL(DeactiveMaster,0)=0
+'@
+        )
+        if ($discountMasters.Count -ne 1) {
+            [void]$issues.Add('C176 Discount master identity/configuration changed.')
+        }
+
+        $incomeMasters=@(Get-OfflineC64SqlRows -Connection $Connection -Sql @'
+SELECT S.CM1 AS IncomeCode FROM dbo.Master1 S
+INNER JOIN dbo.Master1 L ON L.Code=S.CM1 AND L.MasterType=2
+WHERE S.MasterType=13 AND LTRIM(RTRIM(S.Name))='Services'
+AND ISNULL(S.BlockedMaster,0)=0 AND ISNULL(S.DeactiveMaster,0)=0
+AND ISNULL(L.BlockedMaster,0)=0 AND ISNULL(L.DeactiveMaster,0)=0
+'@
+        )
+        if ($incomeMasters.Count -ne 1) {
+            [void]$issues.Add('C176 unique Services income ledger cannot be verified.')
+        }
+        else {
+            $accountRows=@(Get-OfflineC64SqlRows -Connection $Connection -Sql @'
+SELECT MasterCode1,Value1 FROM dbo.Tran2
+WHERE VchType=9 AND VchCode=@Code AND RecType=1
+'@ -Parameters @{Code=$code})
+            $partyRows=@($accountRows|Where-Object {
+                [int]$_.MasterCode1 -eq [int]$Header.MasterCode1 -and
+                [math]::Abs([decimal]$_.Value1 + $net) -le [decimal]0.02
+            })
+            $incomeRows=@($accountRows|Where-Object {
+                [int]$_.MasterCode1 -eq [int]$incomeMasters[0].IncomeCode -and
+                [math]::Abs([decimal]$_.Value1 - $net) -le [decimal]0.02
+            })
+            if ($accountRows.Count -ne 2 -or $partyRows.Count -ne 1 -or
+                $incomeRows.Count -ne 1) {
+                [void]$issues.Add('C176 native party/Services income ledger allocation mismatch.')
+            }
+        }
+        $refs=@(Get-OfflineC64SqlRows -Connection $Connection -Sql @'
+SELECT RecType,Method,NewRefVchType,NewRefVchCode,[No] AS RefNo,Value1
+FROM dbo.Tran3 WHERE VchType=9 AND VchCode=@Code AND RecType=1
+'@ -Parameters @{Code=$code})
+        if ($refs.Count -ne 1 -or
+            [int]$refs[0].Method -ne 1 -or
+            [int]$refs[0].NewRefVchType -ne 9 -or
+            [int]$refs[0].NewRefVchCode -ne $code -or
+            ([string]$refs[0].RefNo).Trim() -cne ([string]$Header.VchNo).Trim() -or
+            [math]::Abs([decimal]$refs[0].Value1 + $net) -gt [decimal]0.02) {
+            [void]$issues.Add('C176 native new-reference identity/amount mismatch.')
+        }
+    }
+    catch {
+        [void]$issues.Add('C176 native readback exception: '+$_.Exception.Message)
+    }
+    $base.complete = ($issues.Count -eq 0)
+    $base.detailAmountMatches = [bool]$base.complete
+    $base.verifiedBy = 'C176_LOCAL_C64_DISCOUNT_PLUS_INCOME_AND_TRAN3'
+    $base.reasons = @($issues.ToArray())
+    return $base
+}
+
 function Test-OfflineVoucherIntegrity {
     param(
         [Parameter(Mandatory = $true)]$Connection,
@@ -1623,6 +2547,145 @@ function Test-OfflineVoucherIntegrity {
             $normalizedExpectedSeries,
             [System.StringComparison]::OrdinalIgnoreCase
         )
+    }
+
+    # C192: all companies in instances.json use the same provider-aware,
+    # native-master-driven comparison. No Bill Sundry name/code whitelist.
+    if([int]$ExpectedPayload.vchType -eq 9 -and
+       @($ExpectedPayload.billSundries|Where-Object{$null -ne $_ -and $_.name}).Count -gt 0 -and
+       (Test-C192ConfiguredCompanySundryMode -InstanceId $InstanceId -CompanyCode $CompanyCode)){
+        return Test-OfflineC156MasterDrivenIntegrity -Connection $Connection -Header $Header `
+            -ExpectedPayload $ExpectedPayload -VoucherDate $VoucherDate -ExpectedSeries $ExpectedSeries `
+            -IsSqlServer $IsSqlServer -InstanceId $InstanceId -CompanyCode $CompanyCode
+    }
+
+    # C176: exact LOCAL Discount-only experimental readback. C175 itself
+    # already independently verified COM creation; the LOCAL ledger must also
+    # verify under this same strict profile during success and crash recovery.
+    # Never let this marker fall through to generic or C156 verification.
+    if (([string]$ExpectedPayload.narration).Trim() -ceq 'C176-LOCAL-DISCOUNT-COM-TEST') {
+        $c176Bs = @($ExpectedPayload.billSundries | Where-Object {
+            $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.name)
+        })
+        if (-not $IsSqlServer -or
+            $InstanceId -cne 'instance_2' -or $CompanyCode -cne 'Comp0005' -or
+            ([string]$Connection.Database) -cne 'BusyComp0005_db12026' -or
+            ([string]$ExpectedPayload.vchSeries).Trim() -cne 'TAX_OTHERS' -or
+            ([string]$ExpectedPayload.saleType).Trim() -cne 'Services' -or
+            $c176Bs.Count -ne 1 -or
+            ([string]$c176Bs[0].name).Trim() -cne 'Discount' -or
+            [int]$c176Bs[0].masterCode -ne 1103) {
+            return @{success=$true;complete=$false;headerFound=$true;
+                detailReadable=$false;verifiedBy='C176_SCOPE_REJECTED';
+                reasons=@('C176 marker/profile/company/fiscal mismatch. Manual review required; do not retry.')}
+        }
+        return Test-OfflineC176DiscountIntegrity -Connection $Connection -Header $Header `
+            -ExpectedPayload $ExpectedPayload -VoucherDate $VoucherDate -ExpectedSeries $ExpectedSeries
+    }
+
+    # C186 always requires the special guarded C156 native comparator, even
+    # after a restart or a manual Check BUSY. Never fall back to amount-only.
+    if (([string]$ExpectedPayload.narration).Trim() -ceq 'C186-NATIVE-MULTI-SUNDRY-TEST' -and
+        (-not $IsSqlServer -or $InstanceId -cne 'instance_2' -or
+         $CompanyCode -cne 'Comp0005' -or
+         ([string]$Connection.Database) -cne 'BusyComp0005_db12026' -or
+         -not (Test-C186LocalExperimentGate) -or -not (Test-C156MasterTestGate))) {
+        return @{success=$true;complete=$false;headerFound=$true;
+          detailReadable=$false;verifiedBy='C186_EXPERIMENT_GATE_MISSING';
+          reasons=@('C186 native fiscal master reconciliation requires the original gated test environment. Do not repost.')}
+    }
+    # C156: strict, resolved-master native verification for LIVE and LOCAL.
+    # A gated master-driven voucher must never use the legacy amount-only path.
+    if ([int]$ExpectedPayload.vchType -eq 9 -and
+        @($ExpectedPayload.billSundries|Where-Object{$null -ne $_}).Count -gt 0 -and
+        (Test-C156MasterTestGate) -and
+        $InstanceId -ceq 'instance_2' -and $CompanyCode -ceq 'Comp0005' -and
+        ([string]$Connection.Database) -ceq 'BusyComp0005_db12026' -and
+        ([string]$ExpectedPayload.narration).Trim() -notin @('C145-BILL-SUNDRY-TEST','C153-BILL-SUNDRY-TEST')) {
+        return Test-OfflineC156MasterDrivenIntegrity -Connection $Connection -Header $Header `
+            -ExpectedPayload $ExpectedPayload -VoucherDate $VoucherDate -ExpectedSeries $ExpectedSeries
+    }
+    # C153: generalized additive test vouchers NEVER pass through generic
+    # amount-only checks. Invalid gate/SQL/master details => REVIEW_REQUIRED.
+    if (([string]$ExpectedPayload.narration).Trim() -ceq 'C153-BILL-SUNDRY-TEST' -and
+        @($ExpectedPayload.billSundries | Where-Object {$null -ne $_}).Count -gt 0) {
+        if ($IsSqlServer -and $InstanceId -ceq 'instance_2' -and
+            $CompanyCode -ceq 'Comp0005' -and
+            ([string]$Connection.Database) -ceq 'BusyComp0005_db12026' -and
+            (Test-C153StartupGate)) {
+            return Test-OfflineC153GeneralizedSaleIntegrity -Connection $Connection -Header $Header `
+                -ExpectedPayload $ExpectedPayload -VoucherDate $VoucherDate -ExpectedSeries $ExpectedSeries
+        }
+        return @{success=$true;complete=$false;headerFound=$true;
+            detailReadable=$false;verifiedBy='C153_NATIVE_READBACK_UNAUTHORIZED';
+            reasons=@('C153 test gate, company or fiscal database mismatch. Do not retry native save.')}
+    }
+
+    # C145: exact mixed profile must not fall through generic verification.
+    # An authorized Comp0005 pilot needs the same explicit gate, SQL database,
+    # and narration marker as the pre-save path. No other case is accepted.
+    $c143Shape=Get-C143TargetShape -Data $ExpectedPayload
+    if (-not [string]::IsNullOrWhiteSpace($c143Shape)) {
+        if ($IsSqlServer -and $InstanceId -ceq 'instance_2' -and
+            $CompanyCode -ceq 'Comp0005' -and
+            ([string]$Connection.Database) -ceq 'BusyComp0005_db12026' -and
+            ([string]$ExpectedPayload.narration).Trim() -ceq 'C145-BILL-SUNDRY-TEST' -and
+            (Test-C148C145StartupGate)) {
+            return Test-OfflineC143ConsolidatedSaleIntegrity -Connection $Connection -Header $Header `
+                -ExpectedPayload $ExpectedPayload -VoucherDate $VoucherDate -ExpectedSeries $ExpectedSeries
+        }
+        return @{success=$true;complete=$false;headerFound=$true;
+            detailReadable=$false;verifiedBy='C145_MIXED_SUNDRY_UNAUTHORIZED';
+            reasons=@('C145 exact test sundries cannot use the generic verifier; verified test database, marker and gate required.')}
+    }
+
+    # C64: verified SQL-native Sale detail comparison for subtractive Discount.
+    # Avoid BUSY COM voucher-number lookups that miss leading spaces and
+    # positive-amount XML sundries that were previously added instead of deducted.
+    if ($IsSqlServer) {
+        $c64Sundries = @($ExpectedPayload.billSundries | Where-Object { $null -ne $_ -and [decimal]$_.amount -ne 0 })
+        $c64Items = @($ExpectedPayload.items | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.itemName) })
+        $c64DiscountOnly = ($c64Sundries.Count -gt 0 -and $c64Items.Count -gt 0)
+        foreach ($bs in $c64Sundries) {
+            if (-not ([string]$bs.name).Trim().Equals('Discount',[System.StringComparison]::OrdinalIgnoreCase)) { $c64DiscountOnly=$false }
+        }
+        foreach ($item in $c64Items) {
+            $itemCode = 0
+            try { $itemCode = [int]$item.itemCode } catch {}
+            if ($itemCode -le 0) { $c64DiscountOnly = $false }
+        }
+        if ($c64DiscountOnly) {
+            return Test-OfflineC64DiscountSaleIntegrity -Connection $Connection -Header $Header `
+                -ExpectedPayload $ExpectedPayload -VoucherDate $VoucherDate -ExpectedSeries $ExpectedSeries
+        }
+        # C86: strict profile selection is required EVEN if the pilot write gate is off.
+        # A voucher that might already exist must never pass generic verification.
+        if ($InstanceId -ieq 'instance_2' -and $CompanyCode -ieq 'Comp0005' -and
+            $c64Sundries.Count -eq 1 -and
+            ([string]$c64Sundries[0].name).Trim() -ieq 'LC Chargers') {
+            return Test-OfflineC86LcServiceSaleIntegrity -Connection $Connection -Header $Header `
+                -ExpectedPayload $ExpectedPayload -VoucherDate $VoucherDate -ExpectedSeries $ExpectedSeries
+        }
+        # C74: exact test-company native GIFT VOUCHER posting, including Tran3 gross reference.
+        if ($InstanceId -ieq 'instance_2' -and $CompanyCode -ieq 'Comp0005' -and
+            $c64Sundries.Count -eq 1 -and $c64Items.Count -gt 0 -and
+            ([string]$c64Sundries[0].name).Trim() -ieq 'GIFT VOUCHER') {
+            return Test-OfflineC74GiftSaleIntegrity -Connection $Connection -Header $Header `
+                -ExpectedPayload $ExpectedPayload -VoucherDate $VoucherDate -ExpectedSeries $ExpectedSeries
+        }
+    }
+
+    # C140 safe regression: unsupported Comp0005 sundries remain REVIEW_REQUIRED,
+    # even when a prior native voucher exists with the same header total.
+    if ($IsSqlServer -and $InstanceId -ieq 'instance_2' -and $CompanyCode -ieq 'Comp0005') {
+        $unverified=@($ExpectedPayload.billSundries | Where-Object {
+            $null -ne $_ -and [math]::Abs([decimal]$_.amount) -gt [decimal]0.005
+        })
+        if ($unverified.Count -gt 0) {
+            return @{success=$true;complete=$false;headerFound=$true;detailReadable=$false;
+                verifiedBy='C140_UNSUPPORTED_SUNDRY_FAIL_CLOSED';
+                reasons=@('Comp0005 sundry accounting lacks a dedicated verified profile.')}
+        }
     }
 
     $detail = $null
@@ -1902,6 +2965,13 @@ function Invoke-OfflineVoucherReconciliation {
         }
 
         $status = ([string]$record.Status).Trim().ToUpperInvariant()
+        $recordOwner = ([string]$record.UserName).Trim()
+        $activeUser = ([string]$AuthResult.user.name).Trim()
+        if ([string]::IsNullOrWhiteSpace($recordOwner) -or
+            -not $recordOwner.Equals($activeUser,[System.StringComparison]::OrdinalIgnoreCase)) {
+            return @{success=$false;httpStatus=403;errorCode='OFFLINE_SYNC_OWNER_MISMATCH';
+                error='Only the original BUSY user can reconcile this local transaction.'}
+        }
 
         if ($status -eq 'SYNCED') {
             return @{
@@ -1911,6 +2981,121 @@ function Invoke-OfflineVoucherReconciliation {
                 finalVchNo = ([string]$record.FinalVchNo).Trim()
                 finalVchCode = if ($null -ne $record.FinalVchCode) { [int]$record.FinalVchCode } else { $null }
                 message = 'This transaction was already confirmed as synchronized.'
+            }
+        }
+
+        # C60: the C59 client marks an ambiguous transport/server response
+        # REVIEW_REQUIRED, but the server can have an explicitly retryable
+        # FAILED ledger record. Only the known pre-native COM series-lookup
+        # failure may be recovered this way. All other FAILED cases retain
+        # their existing safeguards and must not be promoted blindly.
+        if ($status -eq 'FAILED') {
+            $serverError = ([string]$record.ErrorMessage).Trim()
+            $retryAllowed = $false
+            try { $retryAllowed = ([int]$record.CanRetry -eq 1) } catch {}
+            $isKnownPreSaveError = (
+                $serverError -match 'Duplicate voucher check failed:.*Voucher series .* was not found'
+            )
+            $recordOwner = ([string]$record.UserName).Trim()
+            $activeUser = ([string]$AuthResult.user.name).Trim()
+            if (-not $recordOwner.Equals($activeUser, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return @{success=$false; httpStatus=403; errorCode='OFFLINE_SYNC_OWNER_MISMATCH';
+                    error='Only the original user can recover this failed local voucher.'}
+            }
+
+            if ($retryAllowed -and $isKnownPreSaveError -and [int]$record.VchType -eq 9) {
+                $postingNo = ([string]$record.PostingVchNo).Trim()
+                $seriesName = ([string]$record.VchSeries).Trim()
+                if (-not [string]::IsNullOrWhiteSpace($postingNo) -and
+                    -not [string]::IsNullOrWhiteSpace($seriesName)) {
+                    # Recheck the current fiscal DB, not the browser or COM
+                    # series cache. Any found header blocks automatic retry.
+                    $possibleHeader = Find-OfflinePostedVoucher `
+                        -Connection $connection -IsSqlServer $isSqlServer `
+                        -VchType 9 -VchNo $postingNo -SeriesName $seriesName
+                    if ($null -eq $possibleHeader) {
+                        $possibleHeader = Find-OfflinePostedVoucher `
+                            -Connection $connection -IsSqlServer $isSqlServer `
+                            -VchType 9 -VchNo $postingNo
+                    }
+                    if ($null -eq $possibleHeader) {
+                        return @{
+                            success = $false
+                            httpStatus = 200
+                            localId = $LocalId.Trim()
+                            reconciliationStatus = 'FAILED'
+                            canRetry = $true
+                            error = 'The server recorded a pre-native-save series lookup failure and no matching BUSY Sale header was found. The original Local ID can be retried once after the C60 backend fix.'
+                        }
+                    }
+                    return @{
+                        success = $false
+                        httpStatus = 409
+                        reconciliationStatus = 'REVIEW_REQUIRED'
+                        reviewRequired = $true
+                        errorCode = 'OFFLINE_SYNC_POSSIBLE_EXISTING_SALE'
+                        error = 'A Sale header with the candidate number exists in BUSY. Do not retry. The record needs manual identity and integrity verification.'
+                    }
+                }
+            }
+        }
+
+        # C87: One-record recovery of a proven pre-native-save C86 pilot rejection.
+        # The browser shows REVIEW_REQUIRED but the server stores FAILED/CanRetry=1.
+        # Never alter a ledger row here. This endpoint only checks the exact
+        # existing candidate number and may return FAILED to unlock the same
+        # immutable browser localId. The normal sync endpoint still verifies
+        # idempotency hash, permissions, number collisions, and native readback.
+        $isC87Target = (
+            $InstanceId -eq 'instance_2' -and
+            $CompanyCode -eq 'Comp0005' -and
+            ([string]$record.LocalId).Trim().ToLowerInvariant() -eq 'bd8e649c-3c49-41ba-9074-83a70f6b6fe8' -and
+            $status -eq 'FAILED' -and
+            ([string]$record.Phase).Trim().ToUpperInvariant() -eq 'FAILED' -and
+            [int]$record.CanRetry -eq 1 -and
+            [int]$record.VchType -eq 9 -and
+            [int]$record.AttemptCount -eq 1 -and
+            ([string]$record.VchSeries).Trim() -eq 'TAX_OTHERS' -and
+            ([string]$record.RequestedVchNo).Trim() -eq 'NOV-260005' -and
+            ([string]$record.PostingVchNo).Trim() -eq 'NOV-26260003' -and
+            [string]::IsNullOrWhiteSpace([string]$record.FinalVchNo) -and
+            ($null -eq $record.FinalVchCode -or [string]::IsNullOrWhiteSpace([string]$record.FinalVchCode)) -and
+            -not [string]::IsNullOrWhiteSpace([string]$record.RequestHash) -and
+            -not [string]::IsNullOrWhiteSpace([string]$record.RequestPayload) -and
+            ([string]$record.ErrorMessage).Trim() -eq 'No BUSY voucher was saved. Native Bill Sundry preflight refused: C86 LC Chargers pilot is DISABLED; no native Sale will be created.' -and
+            $env:BUSYCLOUD_C86_LC_SERVICES_PILOT -eq '1'
+        )
+        if ($isC87Target) {
+            # No exception handler should convert an uncertain DB lookup into
+            # retry eligibility. Fail closed on missing metadata or any match.
+            $candidateNo = ([string]$record.PostingVchNo).Trim()
+            $candidateSeries = ([string]$record.VchSeries).Trim()
+            $candidateHeader = Find-OfflinePostedVoucher `
+                -Connection $connection -IsSqlServer $isSqlServer `
+                -VchType 9 -VchNo $candidateNo -SeriesName $candidateSeries
+            if ($null -eq $candidateHeader) {
+                $candidateHeader = Find-OfflinePostedVoucher `
+                    -Connection $connection -IsSqlServer $isSqlServer `
+                    -VchType 9 -VchNo $candidateNo
+            }
+            if ($null -ne $candidateHeader) {
+                return @{
+                    success = $false
+                    httpStatus = 409
+                    reconciliationStatus = 'REVIEW_REQUIRED'
+                    reviewRequired = $true
+                    errorCode = 'C87_CANDIDATE_NUMBER_OCCUPIED'
+                    error = 'The previous posting number now exists in BUSY. Automatic retry is blocked until manual voucher identity verification.'
+                }
+            }
+            return @{
+                success = $false
+                httpStatus = 200
+                localId = ([string]$record.LocalId).Trim()
+                reconciliationStatus = 'FAILED'
+                canRetry = $true
+                errorCode = 'C87_VERIFIED_PRE_NATIVE_RETRY'
+                error = 'C87 verified the exact C86 disabled-pilot pre-save rejection and found no native Sale with the recorded posting number. Retry only this SAME local transaction once with the C86 pilot enabled.'
             }
         }
 
@@ -2024,19 +3209,44 @@ function Invoke-OfflineVoucherReconciliation {
             -InstanceId $InstanceId `
             -CompanyCode $CompanyCode
 
+        # C64: protect against multiple native Sales with the same number/series
+        # and another Local ID already claiming the same native VchCode.
+        if ($isSqlServer -and -not (Test-OfflineC64ScopedNativeUniqueness `
+            -Connection $connection -Header $header -LocalId $LocalId.Trim() `
+            -InstanceId $InstanceId -CompanyCode $CompanyCode)) {
+            return @{success=$false;httpStatus=409;reviewRequired=$true;
+                reconciliationStatus='REVIEW_REQUIRED';errorCode='C64_NATIVE_IDENTITY_CONFLICT';
+                error='Native Sale number is ambiguous or already linked to another synchronized Local ID. No change made.'}
+        }
+
         if ($integrity.complete -eq $true) {
             $finalCode = 0
             try { $finalCode = [int]$integrity.vchCode } catch {}
 
-            [void](Set-OfflineSyncLedgerSynced `
-                -Connection $connection `
-                -IsSqlServer $isSqlServer `
-                -Data @{ localId = $LocalId.Trim() } `
-                -InstanceId $InstanceId `
-                -CompanyCode $CompanyCode `
-                -FinalVchNo ([string]$integrity.vchNo).Trim() `
-                -FinalVchCode $finalCode `
-                -WarningMessage 'Confirmed by manual reconciliation check.')
+            if ($isSqlServer -and $integrity.verifiedBy -in @(
+                'C64_NATIVE_TRAN2_READONLY',
+                'C176_LOCAL_C64_DISCOUNT_PLUS_INCOME_AND_TRAN3')) {
+                $claimed=Set-OfflineC64ReconciledWithLedgerLock -Connection $connection `
+                    -LocalId $LocalId.Trim() -InstanceId $InstanceId -CompanyCode $CompanyCode `
+                    -VchCode $finalCode -VchNo ([string]$integrity.vchNo).Trim()
+                if (-not $claimed) {
+                    return @{success=$false;httpStatus=409;reviewRequired=$true;
+                        reconciliationStatus='REVIEW_REQUIRED';errorCode='C64_LEDGER_CLAIM_CONFLICT';
+                        error='The native Sale has already been claimed or this review record changed. Nothing was modified.'}
+                }
+            }
+            else {
+                [void](Set-OfflineSyncLedgerSynced `
+                    -Connection $connection `
+                    -IsSqlServer $isSqlServer `
+                    -Data @{ localId = $LocalId.Trim() } `
+                    -InstanceId $InstanceId `
+                    -CompanyCode $CompanyCode `
+                    -ExpectedStatus 'REVIEW_REQUIRED' `
+                    -FinalVchNo ([string]$integrity.vchNo).Trim() `
+                    -FinalVchCode $finalCode `
+                    -WarningMessage 'Confirmed by manual reconciliation check.')
+            }
 
             return @{
                 success = $true
@@ -2186,6 +3396,30 @@ function Invoke-OfflineVoucherRepair {
 
         if ($null -eq $storedData -or $null -eq $storedData.payload) {
             return @{ success=$false; reviewRequired=$true; httpStatus=409; errorCode='OFFLINE_REPAIR_PAYLOAD_MISSING'; error='The original local transaction payload is missing.' }
+        }
+
+        # C179 (test-only): a C176 Discount LOCAL voucher must NEVER reach
+        # the legacy Modify-Voucher repair writer. That path builds accounting
+        # from a default 'Sales' ledger and can change the Services income
+        # ledger without a verified master-driven account override.
+        # This is a fail-closed guard, not a reconciliation shortcut.
+        # No SQL, COM, or sync-ledger writes occur in this branch.
+        if ((Test-C192ConfiguredCompanySundryMode -InstanceId $InstanceId -CompanyCode $CompanyCode) -and
+            [int]$record.VchType -eq 9 -and
+            @($storedData.payload.billSundries | Where-Object {
+                $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.name)
+            }).Count -gt 0) {
+            return @{
+                success=$false
+                reviewRequired=$true
+                httpStatus=409
+                errorCode='C179_UNSAFE_LEGACY_REPAIR_BLOCKED'
+                error=('C193 blocked legacy Repair BUSY for a native-master-driven LOCAL Sale. '+
+                       'Repair cannot safely reproduce the selected company accounting. '+
+                       'Preserve the record in REVIEW_REQUIRED. Correct native accounting through a '+
+                       'separately verified BUSY21 modification, then use Check BUSY. '+
+                       'Do not Sync, Repair, or recreate the voucher.')
+            }
         }
 
         $candidateNo = ([string]$record.PostingVchNo).Trim()
@@ -2382,6 +3616,7 @@ function Invoke-OfflineVoucherRepair {
             -Data @{ localId=$LocalId.Trim() } `
             -InstanceId $InstanceId `
             -CompanyCode $CompanyCode `
+            -ExpectedStatus 'REVIEW_REQUIRED' `
             -FinalVchNo ([string]$after.vchNo).Trim() `
             -FinalVchCode $finalCode `
             -WarningMessage 'Existing BUSY voucher was repaired from the original local payload and verified.')
@@ -2590,6 +3825,17 @@ function Invoke-OfflineVoucherSync {
         $connection = $ctx.connection
         $isSqlServer = ([int]$ctx.dbType -eq 1)
 
+        # C176: test-only fail-closed fiscal gate BEFORE creation/claiming of
+        # any LOCAL sync ledger record. Never stage test voucher in another DB.
+        if (([string]$Data.payload.narration).Trim() -ceq 'C176-LOCAL-DISCOUNT-COM-TEST') {
+            if ($InstanceId -cne 'instance_2' -or $CompanyCode -cne 'Comp0005' -or
+                -not $isSqlServer -or ([string]$connection.Database) -cne 'BusyComp0005_db12026') {
+                return @{success=$false;created=$false;httpStatus=409;
+                    errorCode='C176_WRONG_FISCAL_CONTEXT';
+                    error='C176 LOCAL Discount experiment is restricted to instance_2/Comp0005 fiscal DB 2026. No sync ledger or native voucher created.'}
+            }
+        }
+
         Ensure-OfflineSyncLedger `
             -Connection $connection `
             -IsSqlServer $isSqlServer
@@ -2685,6 +3931,8 @@ function Invoke-OfflineVoucherSync {
                                 -Data $Data `
                                 -InstanceId $InstanceId `
                                 -CompanyCode $CompanyCode `
+                                -ExpectedStatus 'PROCESSING' `
+                                -ProcessingToken ([string]$record.ProcessingToken) `
                                 -FinalVchNo ([string]$found.VchNo).Trim() `
                                 -FinalVchCode $foundCode `
                                 -WarningMessage 'Recovered after an interrupted synchronization. BUSY voucher contents were verified before returning success.')
@@ -2881,6 +4129,37 @@ function Invoke-OfflineVoucherSync {
             @($payload.billSundries).Count
         ) -ForegroundColor DarkCyan
 
+        # C108: FINAL pre-COM Bill Sundry guard runs BEFORE numbering and
+        # BEFORE the POSTING_TO_BUSY crash boundary. A known rejection is
+        # a validation failure, NOT an uncertain BUSY posting.
+        $c108Decision = Test-C108SaleSundryPreflight -Data $payload `
+            -InstanceId $InstanceId -CompanyCode $CompanyCode -OfflineSyncSale $true
+        if (-not $c108Decision.success) {
+            # Persist the marker as authoritative evidence of a known pre-save
+            # rejection, not an uncertain COM attempt or post-numbering error.
+            $preSaveError = 'C108_SALE_SUNDRY_PRE_SAVE_REJECTED: ' + [string]$c108Decision.error
+            $changed = Set-OfflineSyncLedgerFailed `
+                -Connection $connection `
+                -IsSqlServer $isSqlServer `
+                -Data $Data `
+                -InstanceId $InstanceId `
+                -CompanyCode $CompanyCode `
+                -ProcessingToken $processingToken `
+                -ErrorMessage $preSaveError `
+                -CanRetry $false
+            if ([int]$changed -ne 1) {
+                throw 'C108_LEDGER_STATE_UPDATE_FAILED: pre-save rejection not recorded.'
+            }
+            return @{
+                success=$false; created=$false; reviewRequired=$false
+                retryable=$false; canRetry=$false; httpStatus=422
+                errorCode=[string]$c108Decision.errorCode
+                error=$preSaveError
+                localId=([string]$Data.localId).Trim()
+                message='The Sale was rejected before BUSY posting. Preserve this record; to change the Sale, create a NEW local draft with a new localId.'
+            }
+        }
+
         [void](Set-OfflineSyncLedgerPhase `
             -Connection $connection `
             -IsSqlServer $isSqlServer `
@@ -2916,11 +4195,57 @@ function Invoke-OfflineVoucherSync {
 
         $postingVchNo = ([string]$numberResult.vchNo).Trim()
 
+        # C64: never call native Create-Voucher when the intended number already
+        # belongs to a Sale in the same native series. This also blocks the
+        # earlier GIFT VOUCHER local record from reusing TAXL_21.
+        $alreadyPosted=Find-OfflinePostedVoucher -Connection $connection `
+            -IsSqlServer $isSqlServer -VchType 9 -VchNo $postingVchNo `
+            -SeriesName ([string]$validation.series)
+        if ($null -eq $alreadyPosted) {
+            # BUSY Master1 series metadata may be cached or use a different
+            # master type. Treat any identical native number as a collision
+            # rather than risk a second financial voucher.
+            $alreadyPosted=Find-OfflinePostedVoucher -Connection $connection `
+                -IsSqlServer $isSqlServer -VchType 9 -VchNo $postingVchNo
+        }
+        if ($null -ne $alreadyPosted) {
+            $existingReason="BUSY Sale '$postingVchNo' already exists (VchCode $([int]$alreadyPosted.VchCode)). Native create refused to prevent duplicate or overwrite. Use Check BUSY."
+            [void](Set-OfflineSyncLedgerReviewRequired -Connection $connection `
+                -IsSqlServer $isSqlServer -Data $Data -InstanceId $InstanceId `
+                -CompanyCode $CompanyCode -ProcessingToken $processingToken `
+                -ErrorMessage $existingReason)
+            return @{success=$false;conflict=$true;reviewRequired=$true;httpStatus=409;
+                errorCode='C64_NATIVE_VOUCHER_NUMBER_OCCUPIED';error=$existingReason}
+        }
+
+        # C76 Sales offline: a prepared offline draft may have shown an old
+        # provisional next number. The server always assigns the actual number
+        # on synchronization. Update ONLY the auto-generated New Reference
+        # pointing to that provisional number; never modify a user-selected
+        # Against Reference, split BBA row, or a manual-number voucher.
+        $previousDraftNumber = ([string]$payload.vchNo).Trim()
         $payload | Add-Member `
             -MemberType NoteProperty `
             -Name 'vchNo' `
             -Value $postingVchNo `
             -Force
+        # C193: after BUSY assigns an AUTO number, update ONLY its autogenerated
+        # New Reference for ANY configured company. Against/split refs unchanged.
+        if ((Test-C192ConfiguredCompanySundryMode -InstanceId $InstanceId -CompanyCode $CompanyCode) `
+            -and [bool]$numberResult.isAuto -and $null -ne $payload.refEntries) {
+            foreach ($ref in @($payload.refEntries)) {
+                if ($null -eq $ref) { continue }
+                $refNumber = ([string]$ref.refNo).Trim()
+                if ([int]$ref.refType -eq 1 -and (
+                    [string]::IsNullOrWhiteSpace($refNumber) -or
+                    $refNumber -eq 'AUTO' -or
+                    (-not [string]::IsNullOrWhiteSpace($previousDraftNumber) -and
+                     $refNumber -eq $previousDraftNumber)
+                )) {
+                    $ref | Add-Member -MemberType NoteProperty -Name 'refNo' -Value $postingVchNo -Force
+                }
+            }
+        }
 
         # IMPORTANT CRASH BOUNDARY:
         # Persist the exact candidate number and POSTING_TO_BUSY state BEFORE
@@ -2966,7 +4291,8 @@ function Invoke-OfflineVoucherSync {
             $createResult = Create-Voucher `
                 -Data $payload `
                 -InstanceId $InstanceId `
-                -CompanyCode $CompanyCode
+                -CompanyCode $CompanyCode `
+                -OfflineSyncSale $true
         }
         catch {
             # At this point BUSY creation may have happened before the exception.
@@ -2994,6 +4320,23 @@ function Invoke-OfflineVoucherSync {
                     -CompanyCode $CompanyCode
 
                 if ($integrityAfterException.complete -eq $true) {
+                    # C193: same strict native-identity claim check after a
+                    # COM exception for SQL Server AND Access/BDS companies.
+                    if ((Test-C192ConfiguredCompanySundryMode -InstanceId $InstanceId -CompanyCode $CompanyCode) -and
+                        @($payload.billSundries | Where-Object {
+                            $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.name)
+                        }).Count -gt 0 -and
+                        -not (Test-OfflineC64ScopedNativeUniqueness -Connection $connection `
+                            -Header $foundAfterException -LocalId ([string]$Data.localId).Trim() `
+                            -InstanceId $InstanceId -CompanyCode $CompanyCode -IsSqlServer $isSqlServer)) {
+                        $reviewMessage = 'C176 native voucher identity is ambiguous or already claimed by another localId. No automatic retry.'
+                        [void](Set-OfflineSyncLedgerReviewRequired -Connection $connection `
+                            -IsSqlServer $isSqlServer -Data $Data -InstanceId $InstanceId `
+                            -CompanyCode $CompanyCode -ProcessingToken $processingToken `
+                            -ErrorMessage $reviewMessage)
+                        return @{success=$false;reviewRequired=$true;httpStatus=409;
+                            errorCode='C176_NATIVE_IDENTITY_CONFLICT';error=$reviewMessage}
+                    }
                     [void](Set-OfflineSyncLedgerSynced `
                         -Connection $connection `
                         -IsSqlServer $isSqlServer `
@@ -3001,6 +4344,7 @@ function Invoke-OfflineVoucherSync {
                         -InstanceId $InstanceId `
                         -CompanyCode $CompanyCode `
                         -ProcessingToken $processingToken `
+                        -ExpectedStatus 'PROCESSING' `
                         -FinalVchNo ([string]$foundAfterException.VchNo).Trim() `
                         -FinalVchCode $foundCode `
                         -WarningMessage "Create-Voucher raised an error after BUSY creation, but the complete voucher was confirmed: $($_.Exception.Message)")
@@ -3144,6 +4488,22 @@ function Invoke-OfflineVoucherSync {
                 }
             }
 
+            # C176: native uniqueness is checked before marking LOCAL SYNCED.
+            if (@($payload.billSundries | Where-Object {
+                    $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.name)
+                }).Count -gt 0 -and
+                -not (Test-OfflineC64ScopedNativeUniqueness -Connection $connection `
+                    -Header $confirmedVoucher -LocalId ([string]$Data.localId).Trim() `
+                    -InstanceId $InstanceId -CompanyCode $CompanyCode -IsSqlServer $isSqlServer)) {
+                $reviewMessage='C176 native voucher identity is ambiguous or already linked to another localId. Do not retry.'
+                [void](Set-OfflineSyncLedgerReviewRequired -Connection $connection `
+                    -IsSqlServer $isSqlServer -Data $Data -InstanceId $InstanceId `
+                    -CompanyCode $CompanyCode -ProcessingToken $processingToken `
+                    -ErrorMessage $reviewMessage)
+                return @{success=$false;created=$true;reviewRequired=$true;httpStatus=409;
+                    errorCode='C176_NATIVE_IDENTITY_CONFLICT';error=$reviewMessage}
+            }
+
             $warning = ''
             if (-not $resultInfo.success) {
                 $warning = if (-not [string]::IsNullOrWhiteSpace([string]$resultInfo.error)) {
@@ -3161,6 +4521,7 @@ function Invoke-OfflineVoucherSync {
                 -InstanceId $InstanceId `
                 -CompanyCode $CompanyCode `
                 -ProcessingToken $processingToken `
+                -ExpectedStatus 'PROCESSING' `
                 -FinalVchNo ([string]$confirmedVoucher.VchNo).Trim() `
                 -FinalVchCode $confirmedCode `
                 -WarningMessage $warning)
@@ -3288,5 +4649,447 @@ function Invoke-OfflineVoucherSync {
             try { $connection.Close() } catch {}
             try { $connection.Dispose() } catch {}
         }
+    }
+}
+
+
+# C155 master-driven comparator (unauthorized plan, read-only comparison)
+#requires -Version 5.1
+# C155 - Master-driven native SQL readback comparator (SOURCE ONLY).
+# Consumes a C154 server-resolved plan and trusted Tran1/Tran2/Tran3 rows.
+# NO COM, SQL, file mutation, network, or native SAVE calls. NEVER authorizes a native write.
+
+function ConvertTo-C155Decimal {
+    param($Value, [string]$Field)
+    if ($null -eq $Value) { throw ('C155 missing amount: ' + $Field) }
+    $raw=([string]$Value).Trim()
+    if ($raw -cnotmatch '\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]{1,6})?\z') {
+        throw ('C155 noncanonical number in ' + $Field)
+    }
+    return [decimal]::Parse($raw,
+        [System.Globalization.NumberStyles]::AllowLeadingSign -bor [System.Globalization.NumberStyles]::AllowDecimalPoint,
+        [System.Globalization.CultureInfo]::InvariantCulture)
+}
+# C189: derives BUSY's native header amount from the customer/party account.
+# A third-ledger sundry can make this differ from the UI net-after-adjustment.
+# This check uses ledger identity from the CURRENT fiscal master-driven plan,
+# never a hardcoded Bill Sundry name/code or a fixed difference/amount.
+function Get-C189NativeCustomerHeaderAmount {
+    param($Plan)
+    if ($null -eq $Plan) { throw 'C189 missing native accounting plan.' }
+    $partyCode = [int]$Plan.PartyCode
+    $partyRows = @($Plan.Accounting | Where-Object { [int]$_.Code -eq $partyCode })
+    if ($partyRows.Count -ne 1) { throw 'C189 expected one customer account in native accounting plan.' }
+    $amount = [decimal]$partyRows[0].Amount
+    if ($amount -ge [decimal]0) { throw 'C189 customer account must have a negative Sales amount.' }
+    $expected = -$amount
+    if ($expected -le [decimal]0) { throw 'C189 invalid native voucher header amount.' }
+    return $expected
+}
+
+function Test-C155Near {
+    param($Actual,$Expected,[decimal]$Tolerance=[decimal]0.005)
+    return ([math]::Abs((ConvertTo-C155Decimal $Actual 'actual') - (ConvertTo-C155Decimal $Expected 'expected')) -le $Tolerance)
+}
+function Test-C155MasterDrivenSaleSnapshot {
+    param($Plan,$Native,[string]$ExpectedVoucherNo,[string]$ExpectedVoucherDate,[string]$ExpectedSeries)
+    if($null -eq $Plan -or [string]$Plan.Version -cne 'C154' -or
+       -not [bool]$Plan.MasterDriven -or [bool]$Plan.NativeWriteAuthorized -or
+       $null -eq $Native) {throw 'C155 expects an UNAUTHORIZED C154 master-driven plan and trusted SQL snapshot.'}
+    if([string]::IsNullOrWhiteSpace($ExpectedVoucherNo) -or
+       [string]::IsNullOrWhiteSpace($ExpectedVoucherDate) -or
+       [string]::IsNullOrWhiteSpace($ExpectedSeries)) {throw 'C155 voucher identity/series/date required.'}
+    $issues=New-Object System.Collections.ArrayList
+
+    # Exactly one native Sales header: prevent confusing a duplicated save with a match.
+    $headers=@($Native.Headers | Where-Object {$null -ne $_})
+    if($headers.Count -ne 1){[void]$issues.Add('Native Sales header count must be exactly one.')}
+    else {
+        $h=$headers[0]
+        if([int]$h.VchType -ne 9 -or
+           ([string]$h.VchNo).Trim() -cne $ExpectedVoucherNo -or
+           ([string]$h.Date).Trim() -cne $ExpectedVoucherDate -or
+           ([string]$h.Series).Trim() -cne $ExpectedSeries -or
+           [int]$h.MasterCode1 -ne [int]$Plan.PartyCode){
+            [void]$issues.Add('Native header voucher/type/date/series/customer mismatch.')
+        }
+        if(-not (Test-C155Near $h.VchAmtBaseCur (Get-C189NativeCustomerHeaderAmount -Plan $Plan) ([decimal]0.02))){
+            [void]$issues.Add('Native header monetary total mismatch.')
+        }
+    }
+
+    # Item rows follow the exact C154 input ordinal; never match only on aggregate amount.
+    $items=@($Native.Items | Where-Object {$null -ne $_})
+    $wantItems=@($Plan.Items | Where-Object {$null -ne $_})
+    if($items.Count -ne $wantItems.Count){[void]$issues.Add('Native item row count mismatch.')}
+    for($i=0;$i -lt $wantItems.Count;$i++){
+        $wanted=$wantItems[$i]; $sr=$i+1
+        $matches=@($items | Where-Object {[int]$_.SrNo -eq $sr})
+        if($matches.Count -ne 1){[void]$issues.Add("Item serial $sr missing or duplicated.");continue}
+        $found=$matches[0]
+        if([int]$found.MasterCode1 -ne [int]$wanted.Code -or
+           -not (Test-C155Near $found.Value1 (-[decimal]$wanted.Qty) ([decimal]0.0001)) -or
+           -not (Test-C155Near $found.Value3 (-[decimal]$wanted.Amount) ([decimal]0.02)) -or
+           -not (Test-C155Near $found.D5 ([decimal]$wanted.Amount) ([decimal]0.02))){
+            [void]$issues.Add("Item serial $sr code/quantity/gross mismatch.")
+        }
+    }
+
+    $sundries=@($Native.Sundries | Where-Object {$null -ne $_})
+    $wantSundries=@($Plan.Sundries | Where-Object {$null -ne $_})
+    if($sundries.Count -ne $wantSundries.Count){[void]$issues.Add('Native sundry row count mismatch.')}
+    for($i=0;$i -lt $wantSundries.Count;$i++){
+        $wanted=$wantSundries[$i]; $sr=$i+1
+        $matches=@($sundries | Where-Object {[int]$_.SrNo -eq $sr})
+        if($matches.Count -ne 1){[void]$issues.Add("Sundry serial $sr missing or duplicated.");continue}
+        $found=$matches[0]
+        # Native flat sundries store (Value1,Value2)=(0,0). Native
+        # native percentage examples store (rate, operated-on base) instead.
+        # Treat the percentage shape as a candidate requiring independent
+        # BUSY evidence for this exact method before any native authorization.
+        $wantV1=[decimal]0; $wantV2=[decimal]0
+        # C194: verify the actual XML encoding, not a rule-derived assumption.
+        # An amount-only percentage-configured native master was deliberately
+        # sent without PercentVal or PercentOperatedOn.
+        if([bool]$wanted.EmitPercentFields){
+            $wantV1=[decimal]$wanted.Percent; $wantV2=[decimal]$Plan.ItemGross
+        }
+        if([int]$found.MasterCode1 -ne [int]$wanted.Code -or
+           -not (Test-C155Near $found.Value3 ([decimal]$wanted.Amount) ([decimal]0.02)) -or
+           -not (Test-C155Near $found.Value1 $wantV1 ([decimal]0.02)) -or
+           -not (Test-C155Near $found.Value2 $wantV2 ([decimal]0.02))){
+            [void]$issues.Add("Sundry serial $sr identity/amount mismatch.")
+        }
+    }
+
+    # Native accounts: dynamic expected ledger set, not exactly two fixed rows.
+    # C154 emits party/income/tax entries; duplicate account codes are aggregated.
+    $expected=@{}
+    foreach($a in @($Plan.Accounting)){
+        $code=[int]$a.Code; if($code -le 0){throw 'C155 invalid plan account code.'}
+        if(-not $expected.ContainsKey($code)){$expected[$code]=[decimal]0}
+        $expected[$code]+=[decimal]$a.Amount
+    }
+    $accounts=@($Native.Accounts | Where-Object {$null -ne $_})
+    if($accounts.Count -ne $expected.Count){[void]$issues.Add('Native account row count mismatch.')}
+    $seen=@{}
+    foreach($a in $accounts){
+        $code=[int]$a.MasterCode1
+        if($seen.ContainsKey($code)) {[void]$issues.Add("Duplicated native ledger row $code.");continue}
+        $seen[$code]=$true
+        if(-not $expected.ContainsKey($code)){
+            [void]$issues.Add("Unexpected native ledger account $code.")
+            continue
+        }
+        if(-not (Test-C155Near $a.Value1 $expected[$code] ([decimal]0.02))){
+            [void]$issues.Add("Native ledger amount mismatch for account $code.")
+        }
+    }
+    foreach($code in @($expected.Keys)){
+        if(-not $seen.ContainsKey([int]$code)){[void]$issues.Add("Missing native ledger account $code.")}
+    }
+
+    # Exactly one New Reference; its amount must follow the customer ledger.
+    # This can differ from displayed net after a third-ledger gift adjustment.
+    $refs=@($Native.References | Where-Object {$null -ne $_})
+    if($refs.Count -ne 1){[void]$issues.Add('Native New Reference count must be exactly one.')}
+    else {
+        $r=$refs[0]
+        if([int]$r.RecType -ne 1 -or [int]$r.MasterCode1 -ne [int]$Plan.PartyCode -or
+           [int]$r.Method -ne 1 -or [int]$r.TranType -ne 0 -or
+           ([string]$r.RefNo).Trim() -cne $ExpectedVoucherNo -or
+           ([string]$r.Date).Trim() -cne $ExpectedVoucherDate -or
+           -not (Test-C155Near $r.Value1 (-(Get-C189NativeCustomerHeaderAmount -Plan $Plan)) ([decimal]0.02))){
+            [void]$issues.Add('Native customer New Reference identity/amount mismatch.')
+        }
+    }
+    $reasons=@($issues.ToArray())
+    return [pscustomobject]@{
+        Complete=($reasons.Count -eq 0)
+        Reasons=$reasons
+        Verification='C155_MASTER_DRIVEN_NATIVE_READBACK_PREVIEW_ONLY'
+        NativeWriteAuthorized=$false
+        ExpectedNet=[decimal]$Plan.Net
+        ExpectedNativeHeaderAmount=(Get-C189NativeCustomerHeaderAmount -Plan $Plan)
+        ExpectedItemRows=$wantItems.Count
+        ExpectedSundryRows=$wantSundries.Count
+        ExpectedAccountCodes=$expected.Count
+    }
+}
+
+
+function Get-C192NativeReadRows {
+    param($Connection,[bool]$IsSqlServer,[string]$Sql,[hashtable]$Parameters=@{})
+    $cmd=New-OfflineSyncDbCommand -Connection $Connection -IsSqlServer $IsSqlServer -Sql $Sql -Parameters $Parameters
+    $reader=$null
+    try{
+        $reader=$cmd.ExecuteReader()
+        while($reader.Read()){
+            $o=[ordered]@{}
+            for($i=0;$i -lt $reader.FieldCount;$i++){
+                $o[$reader.GetName($i)]=if($reader.IsDBNull($i)){$null}else{$reader.GetValue($i)}
+            }
+            [pscustomobject]$o
+        }
+    }finally{
+        if($reader){$reader.Close();$reader.Dispose()}
+        $cmd.Dispose()
+    }
+}
+
+function Test-OfflineC156MasterDrivenIntegrity {
+    param($Connection,$Header,$ExpectedPayload,[string]$VoucherDate,
+        [string]$ExpectedSeries,$ExpectedPlan=$null,[bool]$IsSqlServer=$true,
+        [string]$InstanceId,[string]$CompanyCode)
+    $issues=New-Object System.Collections.ArrayList
+    if($null -eq $Header -or $null -eq $Connection -or
+       -not (Test-C192ConfiguredCompanySundryMode -InstanceId $InstanceId -CompanyCode $CompanyCode)){
+        return @{success=$true;complete=$false;headerFound=($null -ne $Header);
+            detailReadable=$false;reasons=@('C192 unknown company or missing native header. No retry.')}
+    }
+    $code=[int]$Header.VchCode
+    if($code -le 0){throw 'C192 native voucher code missing.'}
+    $plan=$ExpectedPlan
+    if($null -eq $plan){
+        # Re-fetch from the CURRENT fiscal company; no saved snapshot is trusted.
+        $scope=Get-C156MasterDrivenContext -Data $ExpectedPayload -InstanceId $InstanceId `
+            -CompanyCode $CompanyCode -OfflineSyncSale $true
+        if($null -eq $scope){throw 'C192 fiscal plan cannot be reconstructed.'}
+        $plan=$scope.Plan
+    }
+    if([string]$plan.Version -cne 'C154' -or -not [bool]$plan.MasterDriven -or
+       [bool]$plan.NativeWriteAuthorized){throw 'C192 expected plan invalid.'}
+    $dateKey=Get-OfflineSyncDateKey -Value $VoucherDate
+    $actualDate=Get-OfflineSyncDateKey -Value $Header.Date
+    $storedSeries=Get-OfflineSyncMasterName -Connection $Connection -IsSqlServer $IsSqlServer `
+        -Code ([int]$Header.VchSeriesCode)
+    $series=Normalize-OfflineSyncSeriesName -Value $storedSeries -VchType 9
+    $wantSeries=Normalize-OfflineSyncSeriesName -Value $ExpectedSeries -VchType 9
+    if([string]::IsNullOrWhiteSpace($dateKey) -or [string]::IsNullOrWhiteSpace($actualDate) -or
+       [string]::IsNullOrWhiteSpace($series) -or $series -ine $wantSeries){
+        [void]$issues.Add('C192 native date or series mismatch.')
+    }
+    $detail=@(Get-C192NativeReadRows -Connection $Connection -IsSqlServer $IsSqlServer -Sql @'
+SELECT [RecType],[SrNo],[MasterCode1],[Value1],[Value2],[Value3],[D5]
+FROM [Tran2] WHERE [VchType]=9 AND [VchCode]=@Code AND [RecType] IN (1,2,3)
+ORDER BY [RecType],[SrNo]
+'@ -Parameters @{Code=$code})
+    $refs=@(Get-C192NativeReadRows -Connection $Connection -IsSqlServer $IsSqlServer -Sql @'
+SELECT [RecType],[MasterCode1],[Method],[TranType],[No] AS [RefNo],[Value1],[Date]
+FROM [Tran3] WHERE [VchType]=9 AND [VchCode]=@Code
+'@ -Parameters @{Code=$code})
+    $normalizedRefs=@(foreach($r in $refs){
+        [pscustomobject]@{RecType=$r.RecType;MasterCode1=$r.MasterCode1;
+            Method=$r.Method;TranType=$r.TranType;RefNo=$r.RefNo;Value1=$r.Value1;
+            Date=(Get-OfflineSyncDateKey -Value $r.Date)}
+    })
+    $native=[pscustomobject]@{
+        Headers=@([pscustomobject]@{VchType=9;VchNo=([string]$Header.VchNo).Trim();
+            Date=$actualDate;Series=$series;MasterCode1=$Header.MasterCode1;
+            VchAmtBaseCur=$Header.VchAmtBaseCur})
+        Items=@($detail|Where-Object{[int]$_.RecType -eq 2})
+        Sundries=@($detail|Where-Object{[int]$_.RecType -eq 3})
+        Accounts=@($detail|Where-Object{[int]$_.RecType -eq 1})
+        References=$normalizedRefs
+    }
+    $result=Test-C155MasterDrivenSaleSnapshot -Plan $plan -Native $native `
+        -ExpectedVoucherNo ([string]$Header.VchNo).Trim() -ExpectedVoucherDate $dateKey `
+        -ExpectedSeries $wantSeries
+    foreach($issue in @($result.Reasons)){[void]$issues.Add([string]$issue)}
+    $complete=($issues.Count -eq 0 -and [bool]$result.Complete)
+    return @{success=$true;complete=$complete;vchCode=$code;vchNo=([string]$Header.VchNo).Trim();
+        headerFound=$true;detailReadable=$true;expectedTotal=[double]$plan.Net;
+        headerAmount=[double]$Header.VchAmtBaseCur;
+        headerAmountMatches=([math]::Abs([decimal]$Header.VchAmtBaseCur-(Get-C189NativeCustomerHeaderAmount -Plan $plan)) -le [decimal]0.02);
+        expectedNativeHeaderAmount=[double](Get-C189NativeCustomerHeaderAmount -Plan $plan);
+        detailAmountMatches=[bool]$result.Complete;
+        verifiedBy=$(if($IsSqlServer){'C192_SQL_TRAN1_TRAN2_TRAN3'}else{'C192_BDS_TRAN1_TRAN2_TRAN3'});
+        reasons=@($issues.ToArray())}
+}
+
+
+# -----------------------------------------------------------------------------
+# E1: PURCHASE LOCAL DRAFT STRUCTURE PREVIEW (NO NATIVE WRITE)
+#
+# This is deliberately NOT wired into /busy/offline-vouchers/sync. That
+# endpoint remains Sale-only, and no Purchase record may be marked SYNCING,
+# SYNCED, or submitted to COM based on the results of this function.
+#
+# The caller supplies the authenticated server-side context. The payload's
+# own company/user fields, if present, are checked, never trusted to select
+# a target company. This helper does not open a database, claim a ledger row,
+# resolve a voucher number, build native XML, or invoke SaveVchFromXML.
+# -----------------------------------------------------------------------------
+function Test-OfflinePurchaseDraftPreviewE1 {
+    param(
+        [Parameter(Mandatory = $true)]$Data,
+        [Parameter(Mandatory = $true)]$AuthResult,
+        [Parameter(Mandatory = $true)][string]$InstanceId,
+        [Parameter(Mandatory = $true)][string]$CompanyCode
+    )
+
+    $errors = New-Object 'System.Collections.Generic.List[string]'
+    $warnings = New-Object 'System.Collections.Generic.List[string]'
+
+    $authUser = Get-OfflineSyncPropertyValue -Object $AuthResult -Names @('user') -DefaultValue $null
+    $userName = ([string](Get-OfflineSyncPropertyValue -Object $authUser -Names @('name') -DefaultValue '')).Trim()
+    if ([string]::IsNullOrWhiteSpace($userName)) {
+        [void]$errors.Add('AUTH_REQUIRED: a server-verified BUSY user is required.')
+    }
+    if ([string]::IsNullOrWhiteSpace($InstanceId) -or [string]::IsNullOrWhiteSpace($CompanyCode)) {
+        [void]$errors.Add('COMPANY_REQUIRED: authenticated instance and company are required.')
+    }
+
+    # Check optional copied scope fields for accidental cross-user/company
+    # mixing. Never use those client-provided values to choose a database.
+    $requestInstance = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('instanceId') -DefaultValue '')).Trim()
+    $requestCompany = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('companyCode') -DefaultValue '')).Trim()
+    $requestUser = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('userName') -DefaultValue '')).Trim()
+    if ($requestInstance -and $requestInstance -ine $InstanceId) {
+        [void]$errors.Add('INSTANCE_MISMATCH: local draft belongs to another instance.')
+    }
+    if ($requestCompany -and $requestCompany -ine $CompanyCode) {
+        [void]$errors.Add('COMPANY_MISMATCH: local draft belongs to another company.')
+    }
+    if ($requestUser -and $requestUser -ine $userName) {
+        [void]$errors.Add('USER_MISMATCH: local draft belongs to another user.')
+    }
+
+    $localId = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('localId') -DefaultValue '')).Trim()
+    if ([string]::IsNullOrWhiteSpace($localId)) {
+        [void]$errors.Add('LOCAL_ID_REQUIRED: the original idempotency identity is missing.')
+    }
+
+    $outerType = 0
+    $outerTypeText = [string](Get-OfflineSyncPropertyValue -Object $Data -Names @('vchType') -DefaultValue '')
+    if (-not [int]::TryParse($outerTypeText, [ref]$outerType) -or $outerType -ne 2) {
+        [void]$errors.Add('VOUCHER_TYPE_UNSUPPORTED: preview accepts Purchase (type 2) only.')
+    }
+
+    $payload = Get-OfflineSyncPropertyValue -Object $Data -Names @('payload') -DefaultValue $null
+    $payloadType = 0
+    if ($null -eq $payload) {
+        [void]$errors.Add('PAYLOAD_REQUIRED: original LOCAL draft snapshot is missing.')
+    }
+    else {
+        $payloadTypeText = [string](Get-OfflineSyncPropertyValue -Object $payload -Names @('vchType') -DefaultValue '')
+        if (-not [int]::TryParse($payloadTypeText, [ref]$payloadType) -or $payloadType -ne 2) {
+            [void]$errors.Add('PAYLOAD_TYPE_MISMATCH: payload.vchType must equal 2.')
+        }
+    }
+
+    $series = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('requestedVchSeries') -DefaultValue '')).Trim()
+    $payloadSeries = ([string](Get-OfflineSyncPropertyValue -Object $payload -Names @('vchSeries') -DefaultValue '')).Trim()
+    if (-not $series) { $series = $payloadSeries }
+    if (-not $series) {
+        [void]$errors.Add('VOUCHER_SERIES_REQUIRED: Purchase series is missing.')
+    }
+    elseif ($payloadSeries -and $series -cne $payloadSeries) {
+        [void]$errors.Add('VOUCHER_SERIES_MISMATCH: stored series differs from snapshot.')
+    }
+
+    $requestedNo = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('requestedVchNo') -DefaultValue '')).Trim()
+    $payloadNo = ([string](Get-OfflineSyncPropertyValue -Object $payload -Names @('vchNo') -DefaultValue '')).Trim()
+    if ($requestedNo -and $payloadNo -and $requestedNo -cne $payloadNo) {
+        [void]$warnings.Add('Voucher number differs between local record and snapshot; native numbering must be resolved afresh.')
+    }
+    # A missing number is allowed for preview; actual native numbering can
+    # ONLY be selected by the authoritative server after approval checks.
+
+    $dateText = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('voucherDate') -DefaultValue '')).Trim()
+    $payloadDate = ([string](Get-OfflineSyncPropertyValue -Object $payload -Names @('date') -DefaultValue '')).Trim()
+    if (-not $dateText) { $dateText = $payloadDate }
+    $isoDate = ''
+    try {
+        if (-not $dateText) { throw 'missing date' }
+        $isoDate = ConvertTo-OfflineSyncNumberingDate -Value $dateText
+    }
+    catch {
+        [void]$errors.Add('INVALID_VOUCHER_DATE: Purchase date is missing or invalid.')
+    }
+    if ($isoDate -and $payloadDate) {
+        try {
+            $payloadIsoDate = ConvertTo-OfflineSyncNumberingDate -Value $payloadDate
+            if ($payloadIsoDate -cne $isoDate) {
+                [void]$errors.Add('VOUCHER_DATE_MISMATCH: stored date differs from snapshot.')
+            }
+        }
+        catch {
+            [void]$errors.Add('INVALID_PAYLOAD_DATE: payload.date is invalid.')
+        }
+    }
+
+    $party = ([string](Get-OfflineSyncPropertyValue -Object $payload -Names @('party') -DefaultValue '')).Trim()
+    $purchaseType = ([string](Get-OfflineSyncPropertyValue -Object $payload -Names @('purchaseType') -DefaultValue '')).Trim()
+    if (-not $party) { [void]$errors.Add('PARTY_REQUIRED: supplier account is missing.') }
+    if (-not $purchaseType) { [void]$errors.Add('PURCHASE_TYPE_REQUIRED: purchase type is missing.') }
+
+    $rawItems = Get-OfflineSyncPropertyValue -Object $payload -Names @('items') -DefaultValue $null
+    $items = @($rawItems | Where-Object { $null -ne $_ })
+    if ($items.Count -eq 0) {
+        [void]$errors.Add('ITEMS_REQUIRED: at least one Purchase item is required.')
+    }
+    $line = 0
+    foreach ($item in $items) {
+        $line++
+        $itemName = ([string](Get-OfflineSyncPropertyValue -Object $item -Names @('itemName') -DefaultValue '')).Trim()
+        if (-not $itemName) {
+            [void]$errors.Add("ITEM_NAME_REQUIRED: Purchase item $line is missing a native item name.")
+        }
+        $qtyValue = Get-OfflineSyncPropertyValue -Object $item -Names @('qty') -DefaultValue 0
+        $qty = [decimal]0
+        if (-not [decimal]::TryParse([string]$qtyValue,
+            [System.Globalization.NumberStyles]::Number,
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            [ref]$qty) -or $qty -le [decimal]0) {
+            [void]$errors.Add("ITEM_QTY_INVALID: Purchase item $line must have positive quantity.")
+        }
+        $amountValue = Get-OfflineSyncPropertyValue -Object $item -Names @('amount') -DefaultValue $null
+        $amount = [decimal]0
+        if ($null -eq $amountValue -or -not [decimal]::TryParse([string]$amountValue,
+            [System.Globalization.NumberStyles]::Number,
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            [ref]$amount)) {
+            [void]$errors.Add("ITEM_AMOUNT_INVALID: Purchase item $line has no valid amount.")
+        }
+    }
+
+    $sundries = @((Get-OfflineSyncPropertyValue -Object $payload -Names @('billSundries') -DefaultValue $null) |
+        Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string](Get-OfflineSyncPropertyValue -Object $_ -Names @('name') -DefaultValue '')) })
+    $references = @((Get-OfflineSyncPropertyValue -Object $payload -Names @('refEntries') -DefaultValue $null) |
+        Where-Object { $null -ne $_ })
+    if ($sundries.Count -gt 0) {
+        [void]$warnings.Add('Purchase Bill Sundries require native master-driven accounting and SQL readback; Sale-only parity is insufficient.')
+    }
+    if ($references.Count -gt 0) {
+        [void]$warnings.Add('Purchase bill-by-bill references require independent native Tran3 verification.')
+    }
+    if (-not (Get-OfflineSyncPropertyValue -Object $payload -Names @('supplierBillNo') -DefaultValue '')) {
+        [void]$warnings.Add('Supplier bill number is blank; check the selected Purchase series native requirements.')
+    }
+
+    # Return descriptive structural preview ONLY. Never claim that native
+    # posting is permitted, regardless of how many in-memory checks pass.
+    return @{
+        success = ($errors.Count -eq 0)
+        readOnly = $true
+        nativePostingAuthorized = $false
+        status = 'STRUCTURE_PREVIEW_ONLY'
+        vchType = 2
+        itemCount = $items.Count
+        sundryCount = $sundries.Count
+        referenceCount = $references.Count
+        series = $series
+        voucherDate = $isoDate
+        errors = @($errors.ToArray())
+        warnings = @($warnings.ToArray())
+        outstandingNativeChecks = @(
+            'SERVER_SIDE_VOUCHER_PERMISSIONS',
+            'NATIVE_PURCHASE_TYPE_AND_SERIES',
+            'NATIVE_PARTY_ITEM_AND_BILL_SUNDRY_MASTERS',
+            'NUMBERING_AND_APPROVAL_POLICY',
+            'PURCHASE_TRAN1_TRAN2_TRAN3_ACCOUNTING_PARITY',
+            'DURABLE_SINGLE_ATTEMPT_RECONCILIATION'
+        )
     }
 }
