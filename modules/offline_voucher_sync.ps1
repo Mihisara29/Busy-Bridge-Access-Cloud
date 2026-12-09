@@ -4569,31 +4569,39 @@ function Invoke-OfflineVoucherSync {
             }
         }
 
-        # Normal pre-creation rejection: safe to retry later. The next attempt
-        # will resolve numbering again from current server state.
+        # E4A: Create-Voucher has already been invoked in POSTING_TO_BUSY.
+        # A failure/false/created=null response does not prove that the native
+        # SaveVchFromXML call was never made. The exact candidate was queried
+        # above and was not confirmed. Therefore never grant an automatic retry.
+        # This intentionally also conservatively blocks some pre-COM rejections
+        # until a separate positive no-save contract can be verified.
         $createError = if (-not [string]::IsNullOrWhiteSpace([string]$resultInfo.error)) {
             [string]$resultInfo.error
         }
         else {
-            'BUSY rejected the voucher before creation.'
+            'BUSY returned an unsuccessful/unconfirmed create result.'
         }
 
-        [void](Set-OfflineSyncLedgerFailed `
+        $reviewMessage = 'E4A UNCONFIRMED NATIVE OUTCOME: Create-Voucher was invoked; no exact complete BUSY voucher was confirmed. The voucher may exist. Do not retry automatically. Reconcile by company, voucher type, series, number and original localId before any further action. Details: ' + $createError
+
+        [void](Set-OfflineSyncLedgerReviewRequired `
             -Connection $connection `
             -IsSqlServer $isSqlServer `
             -Data $Data `
             -InstanceId $InstanceId `
             -CompanyCode $CompanyCode `
             -ProcessingToken $processingToken `
-            -ErrorMessage $createError `
-            -CanRetry $true)
+            -ErrorMessage $reviewMessage)
 
         return @{
             success = $false
-            httpStatus = 400
-            errorCode = 'BUSY_VOUCHER_CREATE_FAILED'
-            error = $createError
-            retryable = $true
+            created = $null
+            conflict = $true
+            reviewRequired = $true
+            retryable = $false
+            httpStatus = 409
+            errorCode = 'OFFLINE_SYNC_POST_ATTEMPT_UNCONFIRMED'
+            error = $reviewMessage
         }
     }
     catch {
