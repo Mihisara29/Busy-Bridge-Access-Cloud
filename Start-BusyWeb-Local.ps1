@@ -13,6 +13,14 @@ param(
     [switch]$ProcessPendingWhatsAppJobs,
     [switch]$CheckOnly
 )
+# C193: No company-specific experimental flags are set by this launcher.
+# The generic Sales Bill Sundry route resolves companies from instances.json.
+# Legacy PDC/admin policies remain independently scoped by their own modules.
+# Clear stale inherited C186/C187 flags from an earlier PowerShell session.
+# This does NOT bypass any accounting or duplicate protections.
+Remove-Item Env:\BUSYCLOUD_C186_LOCAL_MULTI_SUNDRY_TEST_GATE -ErrorAction SilentlyContinue
+Remove-Item Env:\BUSYCLOUD_C187_LIVE_MULTI_SUNDRY_TEST_GATE -ErrorAction SilentlyContinue
+
 $ErrorActionPreference = 'Stop'
 
 function Write-Step([string]$Message, [string]$Color = 'Cyan') {
