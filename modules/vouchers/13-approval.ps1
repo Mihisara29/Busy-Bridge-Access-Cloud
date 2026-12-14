@@ -109,6 +109,182 @@ ORDER BY VchCode DESC
     finally { if ($ownsConnection) { Disconnect-BUSY $fi } }
 }
 
+# C48 TEST PDC ONLY: read-only, fail-closed native identity resolution.
+# A matching marker alone is NOT enough: type, series, receipt date, PDC rows
+# and native stored VchNo are independently checked before approval is changed.
+function Find-BCPdcNewReceiptAfterSaveC48 {
+    param(
+        $fi,
+        [string]$ExpectedNarration2,
+        [string]$ExpectedSeries,
+        [string]$ExpectedDate,
+        [string]$ExpectedVchNo
+    )
+    if ($null -eq $fi -or [string]::IsNullOrWhiteSpace($ExpectedNarration2) -or
+        [string]::IsNullOrWhiteSpace($ExpectedSeries) -or
+        [string]::IsNullOrWhiteSpace($ExpectedDate) -or
+        [string]::IsNullOrWhiteSpace($ExpectedVchNo)) {
+        return @{success=$false;found=$false;error='C48 identity inputs missing'}
+    }
+    $targetDate=$null
+    try { $targetDate=Safe-ParseDate $ExpectedDate } catch {
+        return @{success=$false;found=$false;error='C48 receipt date could not be parsed'}
+    }
+    if ($null -eq $targetDate) {
+        return @{success=$false;found=$false;error='C48 receipt date missing'}
+    }
+    $rs=$null; $posts=$null
+    try {
+        $safeMarker=$ExpectedNarration2.Trim().Replace("'", "''")
+        # The C27/C29 pilot is SQL Server-only and limited to Comp0005.
+        # This query is a read-only cross-check against what BUSY actually saved.
+        $sql=@"
+SELECT DISTINCT T.VchCode,T.VchNo,T.VchSeriesCode,T.[Date],S.[Name] AS SeriesName
+FROM Tran1 AS T
+INNER JOIN VchOtherInfo AS O ON O.VchCode=T.VchCode
+INNER JOIN Master1 AS S ON S.Code=T.VchSeriesCode AND S.MasterType=21
+WHERE T.VchType=14 AND T.Cancelled=0 AND T.VchCancelled=0
+ AND LTRIM(RTRIM(CONVERT(nvarchar(4000),O.Narration2)))=N'$safeMarker'
+"@
+        $rs=$fi.GetRecordset($sql)
+        $matches=@()
+        while ($rs -and -not $rs.EOF) {
+            $seriesName=([string]$rs.Fields.Item('SeriesName').Value).Trim()
+            if ($seriesName.StartsWith('14',[System.StringComparison]::OrdinalIgnoreCase)) {
+                $seriesName=$seriesName.Substring(2)
+            }
+            $dateMatch=$false
+            try { $dateMatch=([datetime]$rs.Fields.Item('Date').Value).Date -eq ([datetime]$targetDate).Date } catch {}
+            if ($dateMatch -and $seriesName.Equals($ExpectedSeries.Trim(),[System.StringComparison]::OrdinalIgnoreCase)) {
+                $matches+=@{
+                    vchCode=[int]$rs.Fields.Item('VchCode').Value
+                    vchNo=([string]$rs.Fields.Item('VchNo').Value).Trim()
+                    vchSeries=$seriesName
+                }
+            }
+            $rs.MoveNext()
+        }
+        if ($rs) { try {$rs.Close()}catch{}; $rs=$null }
+        if ($matches.Count -ne 1) {
+            return @{success=$false;found=$false;candidateCount=$matches.Count;
+                error='C48 saved Receipt identity absent or ambiguous; no approval write permitted'}
+        }
+        $code=[int]$matches[0].vchCode
+        $posts=$fi.GetRecordset("SELECT RecType,COUNT_BIG(*) AS PostingRows FROM Tran2 WHERE VchCode=$code AND VchType=14 GROUP BY RecType")
+        $pdcRows=[long]0;$nonPdcRows=[long]0
+        while ($posts -and -not $posts.EOF) {
+            $kind=[int]$posts.Fields.Item('RecType').Value
+            $rows=[long]$posts.Fields.Item('PostingRows').Value
+            if ($kind -eq 5) { $pdcRows += $rows } else { $nonPdcRows += $rows }
+            $posts.MoveNext()
+        }
+        if ($pdcRows -lt 2 -or $nonPdcRows -ne 0) {
+            return @{success=$false;found=$true;vchCode=$code;
+                error='C48 native Receipt posting is not exclusively PDC; no approval write permitted'}
+        }
+        $stored=[string]$matches[0].vchNo
+        if (-not $stored.Equals($ExpectedVchNo.Trim(),[System.StringComparison]::OrdinalIgnoreCase)) {
+            return @{success=$false;found=$true;vchCode=$code;storedVchNo=$stored;
+                error='C48 native voucher number is blank or differs from proposed number; no approval write permitted'}
+        }
+        return @{success=$true;found=$true;vchCode=$code;vchNo=$stored;vchSeries=$matches[0].vchSeries}
+    }
+    catch {
+        return @{success=$false;found=$false;error=('C48 native readback failed: '+$_.Exception.Message)}
+    }
+    finally {
+        if ($rs) {try {$rs.Close()}catch{}}
+        if ($posts) {try {$posts.Close()}catch{}}
+    }
+}
+
+function Invoke-BusySaleApprovalRecTypeCom {
+    param(
+        $fi,
+        [int]$VchCode,
+        [ValidateSet('Pending','Approved')]
+        [string]$TargetState
+    )
+
+    # E19F5: VchType 9 verified against native BUSY21, 2026-12-11.
+    # Header status 2: ACCOUNT=8, ITEM=9, SUNDRY=10.
+    # Header status 1: ACCOUNT=1, ITEM=2, SUNDRY=3.
+    # This function never changes Tran3 or touches another voucher type.
+    if ($VchCode -le 0) { throw 'E19F5: Invalid Sale voucher identity.' }
+    # PILOT SCOPE: refuse to apply unverified mappings outside this exact fiscal DB.
+    # Access/BDS or another SQL company retains its existing behavior.
+    $dbProbe = $null
+    try {
+        $dbProbe = $fi.GetRecordset('SELECT DB_NAME() AS FiscalName')
+        if (-not $dbProbe -or $dbProbe.EOF) { throw 'E19F5: fiscal DB probe returned nothing.' }
+        $fiscalName = [string]$dbProbe.Fields.Item('FiscalName').Value
+    } catch {
+        throw 'E19F5: Sale approval pilot requires the verified Comp0005 SQL fiscal database; cannot verify DB.'
+    } finally { if ($dbProbe) { try { $dbProbe.Close() } catch {} } }
+    if ($fiscalName -ne 'BusyComp0005_db12026') { return }
+    $expectedStatus = if ($TargetState -eq 'Pending') { 2 } else { 1 }
+    $rs = $null
+    try {
+        $rs = $fi.GetRecordset("SELECT ApprovalStatus FROM Tran1 WHERE VchCode=$VchCode AND VchType=9")
+        if (-not $rs -or $rs.EOF) { throw 'E19F5: Native Sale header missing.' }
+        $headerStatus = [int]$rs.Fields.Item('ApprovalStatus').Value
+        if ($headerStatus -ne $expectedStatus) {
+            throw "E19F5: Sale header status $headerStatus does not match requested $TargetState transition ($expectedStatus)."
+        }
+    } finally { if ($rs) { try { $rs.Close() } catch {} } }
+
+    $before = @{}
+    $rs = $null
+    try {
+        $rs = $fi.GetRecordset("SELECT RecType, COUNT(*) AS RowTotal FROM Tran2 WHERE VchCode=$VchCode AND VchType=9 GROUP BY RecType")
+        while ($rs -and -not $rs.EOF) {
+            $before[[int]$rs.Fields.Item('RecType').Value] = [int]$rs.Fields.Item('RowTotal').Value
+            $rs.MoveNext()
+        }
+    } finally { if ($rs) { try { $rs.Close() } catch {} } }
+
+    $normal = 0; $pending = 0
+    foreach ($kind in @(1,2,3)) { if ($before.ContainsKey($kind)) { $normal += $before[$kind] } }
+    foreach ($kind in @(8,9,10)) { if ($before.ContainsKey($kind)) { $pending += $before[$kind] } }
+    if ($normal -gt 0 -and $pending -gt 0) {
+        throw 'E19F5: Mixed normal/pending Sale detail structure. Requires manual review; no transition attempted.'
+    }
+    $normalItems = if ($before.ContainsKey(2)) { $before[2] } else { 0 }
+    $pendingItems = if ($before.ContainsKey(9)) { $before[9] } else { 0 }
+    if ($normalItems + $pendingItems -le 0) {
+        throw 'E19F5: Sale item detail is missing. Refusing RecType normalization.'
+    }
+    if ($TargetState -eq 'Pending' -and $normal -gt 0) {
+        # Single statement avoids half-converting account/item/sundry rows.
+        # Expression and IN syntax are compatible with SQL Server and Access.
+        $fi.ExecuteQuery("UPDATE Tran2 SET RecType=RecType+7 WHERE VchCode=$VchCode AND VchType=9 AND RecType IN (1,2,3)")
+    } elseif ($TargetState -eq 'Approved' -and $pending -gt 0) {
+        $fi.ExecuteQuery("UPDATE Tran2 SET RecType=RecType-7 WHERE VchCode=$VchCode AND VchType=9 AND RecType IN (8,9,10)")
+    }
+
+    $after = @{}
+    $rs = $null
+    try {
+        $rs = $fi.GetRecordset("SELECT RecType, COUNT(*) AS RowTotal FROM Tran2 WHERE VchCode=$VchCode AND VchType=9 GROUP BY RecType")
+        while ($rs -and -not $rs.EOF) {
+            $after[[int]$rs.Fields.Item('RecType').Value] = [int]$rs.Fields.Item('RowTotal').Value
+            $rs.MoveNext()
+        }
+    } finally { if ($rs) { try { $rs.Close() } catch {} } }
+    $sourceKinds = if ($TargetState -eq 'Pending') { @(1,2,3) } else { @(8,9,10) }
+    $targetKinds = if ($TargetState -eq 'Pending') { @(8,9,10) } else { @(1,2,3) }
+    for ($i=0; $i -lt 3; $i++) {
+        $source = $sourceKinds[$i]; $target = $targetKinds[$i]
+        $beforeSource = if ($before.ContainsKey($source)) { $before[$source] } else { 0 }
+        $beforeTarget = if ($before.ContainsKey($target)) { $before[$target] } else { 0 }
+        $afterSource = if ($after.ContainsKey($source)) { $after[$source] } else { 0 }
+        $afterTarget = if ($after.ContainsKey($target)) { $after[$target] } else { 0 }
+        if ($afterSource -ne 0 -or $afterTarget -ne ($beforeSource + $beforeTarget)) {
+            throw "E19F5: Sale RecType readback mismatch for $source -> $target. Native voucher must be reviewed."
+        }
+    }
+}
+
 function Set-BusyPendingVoucherStructure {
     param(
         $fi,
@@ -125,6 +301,7 @@ function Set-BusyPendingVoucherStructure {
     #   voucher with an equivalent native BUSY-created pending voucher.
     #
     # VERIFIED CURRENTLY:
+    #   9  = Sale (account 1->8, items 2->9, sundries 3->10)
     #   12 = Sale Order
     #   26 = Sales Quotation
     #
@@ -144,6 +321,9 @@ function Set-BusyPendingVoucherStructure {
     # -------------------------------------------------------------------------
 
     switch ($VchType) {
+        9 {
+            Invoke-BusySaleApprovalRecTypeCom -fi $fi -VchCode $VchCode -TargetState 'Pending'
+        }
         12 {
             $fi.ExecuteQuery(@"
 UPDATE Tran2
@@ -166,7 +346,6 @@ WHERE VchCode=$VchCode
 
         # The remaining BUSY Approval voucher types are intentionally left
         # unchanged until their native pending structures are verified:
-        #   9  Sale
         #   11 Delivery Order
         #   3  Sale Return
         #   14 Receipt
@@ -197,9 +376,13 @@ function Set-BusyApprovedVoucherStructure {
     # back to the normal/approved representation.
     #
     # VERIFIED:
+    #   VchType 9 Sale             : RecType 8/9/10 -> 1/2/3
     #   VchType 12 Sale Order       : RecType 15 -> 4
     #   VchType 26 Sales Quotation  : RecType 21 -> 20
     switch ($VchType) {
+        9 {
+            Invoke-BusySaleApprovalRecTypeCom -fi $fi -VchCode $VchCode -TargetState 'Approved'
+        }
         12 {
             $fi.ExecuteQuery(@"
 UPDATE Tran2
@@ -234,7 +417,8 @@ function Set-WebCreatedVoucherApprovalState {
         [string]$VchDate = "",
         [string]$UserName,
         [string]$InstanceId = "",
-        [string]$CompanyCode = ""
+        [string]$CompanyCode = "",
+        $VerifiedPdcIdentityC48 = $null
     )
 
     # Verified BUSY mapping:
@@ -251,7 +435,15 @@ function Set-WebCreatedVoucherApprovalState {
         $approvalRequired = [bool]$config.data.approval_required
         $targetStatus = if ($approvalRequired) { 2 } else { 0 }
 
-        $state = Get-VoucherApprovalStateByIdentity -VchType $VchType -VchNo $VchNo -VchSeries $VchSeries -VchDate $VchDate -InstanceId $InstanceId -CompanyCode $CompanyCode -ExistingFi $fi
+        if ($null -ne $VerifiedPdcIdentityC48) {
+            if ($VchType -ne 14 -or -not $VerifiedPdcIdentityC48.success -or
+                [int]$VerifiedPdcIdentityC48.vchCode -le 0) {
+                return @{success=$false;error='C48 verified PDC identity invalid'}
+            }
+            $state=@{success=$true;found=$true;vchCode=[int]$VerifiedPdcIdentityC48.vchCode}
+        } else {
+            $state = Get-VoucherApprovalStateByIdentity -VchType $VchType -VchNo $VchNo -VchSeries $VchSeries -VchDate $VchDate -InstanceId $InstanceId -CompanyCode $CompanyCode -ExistingFi $fi
+        }
         if (-not $state.success) { return $state }
         if (-not $state.found) { return @{ success=$false; error="Created voucher was saved, but its VchCode could not be resolved for approval processing." } }
 
@@ -344,6 +536,55 @@ function Invoke-BusyCloudApprovalRecTypeTransition {
         [ValidateSet('Pending','Approved')]
         [string]$TargetState
     )
+
+    # E19F5: SQL/Access direct approvals use the same type-9 mapping.
+    # The caller updates Tran1 inside a transaction before invoking this helper.
+    if ($VchType -eq 9) {
+        if ($VchCode -le 0) { throw 'E19F5: Invalid Sale voucher identity.' }
+        # PILOT SCOPE: only empirically verified SQL company/fiscal DB.
+        if ([string]$Connection.Database -ne 'BusyComp0005_db12026') { return }
+        $expectedHeaderStatus = if ($TargetState -eq 'Pending') { 2 } else { 1 }
+        $headerCmd = $Connection.CreateCommand()
+        $headerCmd.Transaction = $Transaction
+        $headerCmd.CommandText = "SELECT ApprovalStatus FROM Tran1 WHERE VchCode=$VchCode AND VchType=9"
+        $headerStatusRaw = $headerCmd.ExecuteScalar()
+        if ($null -eq $headerStatusRaw -or [int]$headerStatusRaw -ne $expectedHeaderStatus) {
+            throw 'E19F5: Invalid Sale approval header transition; rolling back.'
+        }
+        $sourceTypes = if ($TargetState -eq 'Pending') { '1,2,3' } else { '8,9,10' }
+        $targetTypes = if ($TargetState -eq 'Pending') { '8,9,10' } else { '1,2,3' }
+        $sourceCmd = $Connection.CreateCommand()
+        $sourceCmd.Transaction = $Transaction
+        $sourceCmd.CommandText = "SELECT COUNT(*) FROM Tran2 WHERE VchCode=$VchCode AND VchType=9 AND RecType IN ($sourceTypes)"
+        $sourceCount = [int]$sourceCmd.ExecuteScalar()
+        $targetCmd = $Connection.CreateCommand()
+        $targetCmd.Transaction = $Transaction
+        $targetCmd.CommandText = "SELECT COUNT(*) FROM Tran2 WHERE VchCode=$VchCode AND VchType=9 AND RecType IN ($targetTypes)"
+        $targetCount = [int]$targetCmd.ExecuteScalar()
+        if ($sourceCount -gt 0 -and $targetCount -gt 0) {
+            throw 'E19F5: Mixed Sale RecType structures; transaction rolled back.'
+        }
+        $itemCmd = $Connection.CreateCommand()
+        $itemCmd.Transaction = $Transaction
+        $itemCmd.CommandText = "SELECT COUNT(*) FROM Tran2 WHERE VchCode=$VchCode AND VchType=9 AND RecType IN (2,9)"
+        if ([int]$itemCmd.ExecuteScalar() -le 0) {
+            throw 'E19F5: Sale has no item rows; transaction rolled back.'
+        }
+        if ($sourceCount -gt 0) {
+            $delta = if ($TargetState -eq 'Pending') { '+7' } else { '-7' }
+            $sql = "UPDATE Tran2 SET RecType=RecType$delta WHERE VchCode=$VchCode AND VchType=9 AND RecType IN ($sourceTypes)"
+            $updatedCount = Invoke-BusyCloudApprovalNonQuery -Connection $Connection -Transaction $Transaction -Sql $sql
+            if ([int]$updatedCount -ne $sourceCount) {
+                throw 'E19F5: Unexpected Sale RecType update count; transaction rolled back.'
+            }
+        }
+        $verifySource = [int]$sourceCmd.ExecuteScalar()
+        $verifyTarget = [int]$targetCmd.ExecuteScalar()
+        if ($verifySource -ne 0 -or $verifyTarget -ne ($sourceCount + $targetCount)) {
+            throw 'E19F5: Sale RecType verification failed; transaction rolled back.'
+        }
+        return
+    }
 
     $sql = $null
 

@@ -1,4 +1,4 @@
-# busy_api.ps1
+﻿# busy_api.ps1
 # BUSY 21 Enterprise REST API Bridge v4.5
 # Access / SQL Server Hybrid Version
 # ─────────────────────────────────────────────────────────────
@@ -14,6 +14,19 @@ param(
 )
 # BUSYWEB_REPORT_PORT_SPLIT_V1
 $script:BusyBridgeServiceMode = $ServiceMode
+
+# C58 TEST-PILOT STARTUP: enable the existing C27 gate when MAIN starts.
+# C27 STILL restricts writes to an authenticated admin in instance_2 / Comp0005,
+# plus explicit per-request confirmation and native receipt validation.
+# This does NOT turn on PDC writes for other customers or for Reports API.
+if ($ServiceMode -ceq 'Main') {
+    $env:BUSYCLOUD_PDC_PILOT_NATIVE_WRITES = 'I_ENABLE_PDC_PILOT_NATIVE_SAVES'
+    Write-Host '  [PDC-C58] Comp0005 test-pilot write gate active on Main startup (C27 company/admin safeguards remain).' -ForegroundColor DarkGreen
+} else {
+    # A standalone Reports process must never inherit a pilot-write capability.
+    Remove-Item Env:\BUSYCLOUD_PDC_PILOT_NATIVE_WRITES -ErrorAction SilentlyContinue
+}
+
 
 $moduleDir = Join-Path $PSScriptRoot "modules"
 
@@ -203,6 +216,24 @@ if (-not (Get-Command Get-ExecutiveSalesInsights -CommandType Function -ErrorAct
 Write-Host "  Loaded: dashboard_permissions.ps1" -ForegroundColor Gray
 . (Load-Module "whatsapp_jobs.ps1")
 Write-Host "  Loaded: whatsapp_jobs.ps1" -ForegroundColor Gray
+
+. (Load-Module "sales_commission.ps1")
+. (Load-Module "sales_commission_partial_v1_3.ps1")
+. (Load-Module "sales_commission_admin_v1.ps1")
+. (Load-Module "pdc_shadow_receipt_create.ps1")
+. (Load-Module "pdc_pilot_gate.ps1")
+. (Load-Module "pdc_create_xml.ps1")
+. (Load-Module "pdc_create_preflight.ps1")
+. (Load-Module "pdc_status_readonly.ps1")
+. (Load-Module "pdc_create_attempt.ps1")
+. (Load-Module "pdc_regular_xml.ps1")
+. (Load-Module "pdc_regular_preflight.ps1")
+. (Load-Module "pdc_regular_native.ps1")
+. (Load-Module "pdc_conversion_attempt.ps1")
+. (Load-Module "pdc_conversion_orchestrator.ps1")
+. (Load-Module "pdc_commission_scoped.ps1")
+Write-Host "  Loaded: sales_commission_partial_v1_3.ps1" -ForegroundColor Gray
+Write-Host "  Loaded: sales_commission.ps1" -ForegroundColor Gray
 
 . (Load-Module "routes.ps1")
 Write-Host "  Loaded: routes.ps1" -ForegroundColor Gray
@@ -409,4 +440,14 @@ else {
 # START SERVER
 # ============================================================
 
+# BUSYCLOUD_AUTOSCHEMA_STARTUP_V1
+# BusyCloud-managed tables are ensured automatically on MAIN backend startup.
+# This uses only the active financial-year database for PDC and commission.
+if ($ServiceMode -eq 'Main') {
+    . (Load-Module "busycloud_schema_startup.ps1")
+    $extensionSchema = Initialize-BusyCloudExtensionStorage -ModuleRoot $moduleDir -VerboseOutput $true
+    if (-not $extensionSchema.success) {
+        Write-Host ("  [WARN] Custom schema bootstrap: {0} feature/company error(s). Writes must validate schema before conversion." -f $extensionSchema.failed) -ForegroundColor DarkYellow
+    }
+}
 Start-BUSYServer -Port $Port

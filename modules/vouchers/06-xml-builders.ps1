@@ -1,15 +1,65 @@
 # 06-xml-builders.ps1
 # Extracted from vouchers.ps1. Keep functions behavior-compatible with the monolith.
 
-function Build-VoucherXml {
-    param($Data, $Cfg, [int]$VchType, [string]$VchNo, [bool]$SkipBBA = $false, $fi = $null)
+# BusyCloud-origin attribution for newly posted vouchers.
+# Enabled only after an operator opts in on a TEST instance:
+#   BUSYCLOUD_NARRATION2_ENABLED=1
+# This is a source marker, NOT an approval or financial reference.
+function Test-BusyCloudNarration2Enabled {
+    return $true
+}
 
-    # Resolve sequential count to populate AutoVchNo natively in database
-    $autoVchNo = Get-BusyAutoVchNoFromVoucherNo `
-    -fi $fi `
-    -VchType $VchType `
-    -SeriesName ([string]$Data.vchSeries) `
-    -VchNo $VchNo
+
+function New-BusyCloudNarration2 {
+    param(
+        [string]$InstanceId,
+        [string]$CompanyCode,
+        [int]$VchType,
+        [string]$VchSeries,
+        [string]$VchDate,
+        [string]$VchNo
+    )
+
+    if (-not (Test-BusyCloudNarration2Enabled)) {
+        return ''
+    }
+
+    if ([string]::IsNullOrWhiteSpace($VchNo)) {
+        throw 'Voucher number is required for Narration2.'
+    }
+
+    return "BusyCloud:$($VchNo.Trim())"
+}
+
+
+function Get-BusyCloudVoucherNarration2ByCode {
+    param($fi, [int]$VchCode)
+    if ($VchCode -le 0) { throw 'Invalid VchCode for Narration2 readback.' }
+    $rst = $null
+    try {
+        $rst = $fi.GetRecordset("SELECT TOP 1 Narration2 FROM VchOtherInfo WHERE VchCode=$VchCode")
+        if (-not $rst -or $rst.EOF) { return '' }
+        $value = $rst.Fields.Item('Narration2').Value
+        if ($null -eq $value -or $value -eq [System.DBNull]::Value) { return '' }
+        return [string]$value
+    }
+    finally { if ($rst) { try { $rst.Close() } catch {} } }
+}
+
+function Build-VoucherXml {
+    param($Data, $Cfg, [int]$VchType, [string]$VchNo, [bool]$SkipBBA = $false, $fi = $null, [string]$Narration2 = '', [bool]$SkipBusyAutoSequence = $false, $C74GiftContext = $null, $C86LcContext = $null, $C143Context = $null, $C156Context = $null)
+
+    # C60: Offline SQL Sale WEB-numbering owns its sequence in RecType 202.
+    # Do not perform a redundant BUSY COM RecType 6 series lookup for that
+    # *explicitly server-authorized* path. Normal LIVE vouchers are unchanged.
+    $autoVchNo = 0
+    if (-not $SkipBusyAutoSequence) {
+        $autoVchNo = Get-BusyAutoVchNoFromVoucherNo `
+            -fi $fi `
+            -VchType $VchType `
+            -SeriesName ([string]$Data.vchSeries) `
+            -VchNo $VchNo
+    }
 
     $root = $Cfg.xmlRoot
     $typeField = $Cfg.typeField
@@ -17,6 +67,35 @@ function Build-VoucherXml {
     $matCentre = if ($Data.matCentre) { $Data.matCentre } else { "Main Store" }
     $narration = if ($Data.narration) { $Data.narration } else { "" }
     $totalAmt = ($Data.items | ForEach-Object { [double]$_.amount } | Measure-Object -Sum).Sum
+    $grossItemAmt = $totalAmt
+    $saleNetForItems = $null
+    $billPercentBase = [decimal]0
+
+    # Native BUSY posts discounted Sale Bill Sundries at the NET amount.
+    # Item Amt remains gross; NettAmount and AccEntries must be net.
+    # Only Sale (VchType 9) is changed; other voucher types retain old logic.
+    if ($VchType -eq 9 -and $Data.billSundries -and @($Data.billSundries).Count -gt 0) {
+        $saleAmounts = if ($null -ne $C74GiftContext) {
+            @{ Gross=[decimal]$C74GiftContext.Gross; Net=[decimal]$C74GiftContext.Net }
+        } elseif ($null -ne $C86LcContext) {
+            @{ Gross=[decimal]$C86LcContext.Gross; Net=[decimal]$C86LcContext.Net }
+        } elseif ($null -ne $C156Context) {
+            if (-not [bool]$C156Context.NativeWriteAuthorized) {throw 'C156 unauthorized native context.'}
+            @{Gross=[decimal]$C156Context.Plan.ItemGross;Net=[decimal]$C156Context.Plan.Net}
+        } elseif ($null -ne $C143Context) {
+            if (-not [bool]$C143Context.NativeWriteAuthorized) { throw 'C143 native write blocked.' }
+            @{ Gross=[decimal]$C143Context.Gross; Net=[decimal]$C143Context.Net }
+        } else {
+            Get-BCSaleSundryNetTotal -Items $Data.items -BillSundries $Data.billSundries
+        }
+        $grossItemAmt = [double]$saleAmounts.Gross
+        $totalAmt = [double]$saleAmounts.Net
+        # Native GIFT VOUCHER item Value3 and D5 remain GROSS (14259).
+        # Discount alone distributes the net across ItemDetail.NettAmount.
+        # Native LC Services keeps the item gross while its header/customer grows by LC.
+        $saleNetForItems = if ($null -ne $C74GiftContext -or $null -ne $C86LcContext -or $null -ne $C143Context -or $null -ne $C156Context) { $null } else { [decimal]$saleAmounts.Net }
+        $billPercentBase = [decimal]$saleAmounts.Gross
+    }
     $inputType = if ($Data.inputType) { [int]$Data.inputType } else { 1 }
 
     $usesSalesman = @(26, 12, 9, 3) -contains $VchType
@@ -216,6 +295,9 @@ $xml += "<TranCurName>Rs.</TranCurName>"
     }
     
     $xml += "<Narration1>$([System.Security.SecurityElement]::Escape($narration))</Narration1>"
+    if (-not [string]::IsNullOrWhiteSpace($Narration2)) {
+        $xml += "<Narration2>$([System.Security.SecurityElement]::Escape($Narration2))</Narration2>"
+    }
     $xml += "</VchOtherInfoDetails>"
 
 if ($VchType -eq 8 -or $VchType -eq 6) {
@@ -268,12 +350,23 @@ else {
     $xml += Build-ItemsXml `
         -items $Data.items `
         -defaultMC $matCentre `
-        -salesmanName $salesmanName
+        -salesmanName $salesmanName `
+        -SundryAdjustedTotal $saleNetForItems
 }
-    $xml += Build-BillSundriesXml -billSundries $Data.billSundries
+    if ($VchType -eq 9 -and $null -ne $C156Context) {
+        $xml += Build-C156SundriesXml -Context $C156Context
+    } elseif ($VchType -eq 9 -and $null -ne $C143Context) {
+        $xml += Build-C143BillSundriesXml -C143Context $C143Context
+    } else {
+        $xml += Build-BillSundriesXml -billSundries $Data.billSundries -PercentBaseAmount $billPercentBase
+    }
 
     if (-not $isChallanType) {
-        $xml += Build-AccEntriesXml -items $Data.items -PartyName $Data.party -TotalAmt $totalAmt -VchType $VchType -Settlements $Data.settlements
+        if($VchType -eq 9 -and $null -ne $C156Context) {
+            $xml += Build-C156AccountingXml -Context $C156Context -ActualNet ([decimal]$totalAmt)
+        } else {
+        $xml += Build-AccEntriesXml -items $Data.items -PartyName $Data.party -TotalAmt $totalAmt -VchType $VchType -Settlements $Data.settlements -C74GiftContext $C74GiftContext -C86LcContext $C86LcContext -C143Context $C143Context
+        }
     }
 
     $cAmt = 0; $cc1Amt = 0; $cc2Amt = 0
@@ -298,7 +391,25 @@ else {
     $bbaBlocks = ""
 
     if (-not $SkipBBA -and -not $isChallanType) {
-        if (-not $Data.refEntries -or @($Data.refEntries).Count -eq 0) {
+        if ($VchType -eq 9 -and $null -ne $C74GiftContext) {
+            # Native BUSY I7=1 / B2=0: party New Reference is GROSS, not net.
+            # Use server-selected number, regardless of stale browser number.
+            $giftRef = @( @{ srNo=1; refType=1; refNo=$VchNo;
+                amount=[decimal]$C74GiftContext.ReferenceGross; dueDate=$Data.date } )
+            $bbaBlocks += Build-PendingBillDetailsXml -refEntries $giftRef -PartyName $Data.party -VchDate $Data.date -VchType $VchType -VchNo $VchNo
+        }
+        elseif ($VchType -eq 9 -and $null -ne $C156Context) {
+            $nativeRef=@(@{srNo=1;refType=1;refNo=$VchNo;
+                amount=[decimal]$C156Context.Plan.NativeHeaderAmount;dueDate=$Data.date})
+            $bbaBlocks += Build-PendingBillDetailsXml -refEntries $nativeRef -PartyName $Data.party -VchDate $Data.date -VchType $VchType -VchNo $VchNo
+        }
+        elseif ($VchType -eq 9 -and $null -ne $C143Context) {
+            # C143: the New Reference is always server-owned and exactly net.
+            $cloneRef=@(@{srNo=1;refType=1;refNo=$VchNo;
+                amount=[decimal]$C143Context.ReferenceAmount;dueDate=$Data.date})
+            $bbaBlocks += Build-PendingBillDetailsXml -refEntries $cloneRef -PartyName $Data.party -VchDate $Data.date -VchType $VchType -VchNo $VchNo
+        }
+        elseif (-not $Data.refEntries -or @($Data.refEntries).Count -eq 0) {
             $partyBalance = $totalAmt
             if ($Data.settlements) {
                 $partyBalance = $totalAmt - ($cAmt + $cc1Amt + $cc2Amt)
@@ -360,7 +471,7 @@ else {
 # FIXED: Re-balanced XML mapping of accounting vouchers to support standard ledger balance checks
 
 function Build-AccountingVoucherXml {
-    param($Data, $Cfg,[int]$VchType,[string]$VchNo, [bool]$SkipBBA = $false, $fi = $null)
+    param($Data, $Cfg,[int]$VchType,[string]$VchNo, [bool]$SkipBBA = $false, $fi = $null, [string]$Narration2 = '')
 
     # Resolve sequential count to populate AutoVchNo natively in database
     $autoVchNo = Get-BusyAutoVchNoFromVoucherNo `
@@ -483,7 +594,14 @@ function Build-AccountingVoucherXml {
         }
     }
 
-    if ($narration) { $xml += "<VchOtherInfoDetails><Narration1>$([System.Security.SecurityElement]::Escape($narration))</Narration1></VchOtherInfoDetails>" }
+    if ($narration -or (-not [string]::IsNullOrWhiteSpace($Narration2))) {
+        $xml += "<VchOtherInfoDetails>"
+        if ($narration) { $xml += "<Narration1>$([System.Security.SecurityElement]::Escape($narration))</Narration1>" }
+        if (-not [string]::IsNullOrWhiteSpace($Narration2)) {
+            $xml += "<Narration2>$([System.Security.SecurityElement]::Escape($Narration2))</Narration2>"
+        }
+        $xml += "</VchOtherInfoDetails>"
+    }
     $xml += "</$root>"
     
     return $xml

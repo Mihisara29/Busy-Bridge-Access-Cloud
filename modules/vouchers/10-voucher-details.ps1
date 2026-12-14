@@ -952,11 +952,74 @@ ORDER BY
     }
 }
 
+
+# C51: read-only exact Receipt identity; scoped to test SQL fiscal database.
+# A voucher number may be blank. The positive BUSY VchCode is authoritative,
+# but ONLY after the fiscal company, series, date, type and cancellation match.
+function Resolve-BCPdcC51ReceiptByCode {
+    param(
+        [int]$VchCode, [string]$VchSeries, [string]$VchDate,
+        [string]$VchNo='', [string]$InstanceId='', [string]$CompanyCode=''
+    )
+    if ($InstanceId -ine 'instance_2' -or $CompanyCode -ine 'Comp0005' -or
+        $VchCode -le 0 -or [string]::IsNullOrWhiteSpace($VchSeries) -or
+        [string]::IsNullOrWhiteSpace($VchDate)) {
+        return @{success=$false;error='C51 pilot identity input rejected.'}
+    }
+    $cn=$null; $cmd=$null; $reader=$null
+    try {
+        $parsed=Safe-ParseDate $VchDate
+        if ($null -eq $parsed) { throw 'C51_DATE_INVALID' }
+        $direct=Get-FastVoucherDirectConnection -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if (-not $direct -or [int]$direct.dbType -ne 1 -or
+            [string]$direct.database -cne 'BusyComp0005_db12026') { throw 'C51_FISCAL_MISMATCH' }
+        $cn=$direct.connection
+        if ($cn.State -ne [System.Data.ConnectionState]::Open) {$cn.Open()}
+        $cmd=$cn.CreateCommand();$cmd.CommandTimeout=8
+        $cmd.CommandText=@'
+SELECT T.VchCode,T.VchType,T.VchNo,T.VchSeriesCode,T.[Date],
+       T.ApprovalStatus,T.Cancelled,T.VchCancelled,S.[Name] AS SeriesName
+FROM dbo.Tran1 T
+INNER JOIN dbo.Master1 S ON S.Code=T.VchSeriesCode AND S.MasterType=21
+WHERE T.VchCode=@id AND T.VchType=14
+'@
+        [void]$cmd.Parameters.Add('@id',[System.Data.SqlDbType]::Int)
+        $cmd.Parameters['@id'].Value=$VchCode
+        $reader=$cmd.ExecuteReader()
+        if (-not $reader.Read()) { throw 'C51_CODE_NOT_FOUND' }
+        $dbNumber=([string]$reader['VchNo']).Trim()
+        $rawSeries=([string]$reader['SeriesName']).Trim()
+        $series=$rawSeries
+        if ($series.StartsWith('14',[System.StringComparison]::OrdinalIgnoreCase)) {
+            $series=$series.Substring(2)
+        }
+        $voucherDate=([datetime]$reader['Date']).Date
+        $approval=[int]$reader['ApprovalStatus']
+        $cancelled=[bool]$reader['Cancelled'] -or [bool]$reader['VchCancelled']
+        $matches=($series.Equals($VchSeries.Trim(),[System.StringComparison]::OrdinalIgnoreCase) -and
+            $voucherDate -eq ([datetime]$parsed).Date -and -not $cancelled -and
+            ([string]::IsNullOrWhiteSpace($VchNo) -or
+             $dbNumber.Equals($VchNo.Trim(),[System.StringComparison]::OrdinalIgnoreCase)))
+        if ($reader.Read()) {throw 'C51_MULTIPLE_CODE_ROWS'}
+        if (-not $matches) {throw 'C51_SERIES_DATE_NUMBER_OR_CANCEL_MISMATCH'}
+        return @{success=$true;found=$true;vchCode=$VchCode;vchNo=$dbNumber;
+            vchSeries=$series;date=$voucherDate.ToString('yyyy-MM-dd');approvalStatus=$approval}
+    } catch {
+        Write-Warning ('[C51 RECEIPT READONLY] '+$_.Exception.Message)
+        return @{success=$false;found=$false;error='Exact native Receipt identity verification failed.'}
+    } finally {
+        if ($reader){$reader.Close();$reader.Dispose()}
+        if ($cmd){$cmd.Dispose()}
+        if ($cn){$cn.Close();$cn.Dispose()}
+    }
+}
+
 function Get-AccountVoucherDetail {
     param(
         [int]$VchType,[string]$VchNo,[string]$VchSeries,
         [string]$VchDate,
-        [string]$InstanceId = "",[string]$CompanyCode = "")
+        [string]$InstanceId = "",[string]$CompanyCode = "",
+        [int]$RequestedVchCode = 0)
 
     # Resolve if SQL or Access from instances.json
     $targetInst = Get-InstanceConfig -InstanceId $InstanceId
@@ -965,8 +1028,18 @@ function Get-AccountVoucherDetail {
     $isSql = ($dbType -eq 1)
 
     $vchCode = 0
-    
-    if ($isSql) {
+    $verifiedNumber = $VchNo
+
+    if ($RequestedVchCode -gt 0) {
+        if (-not $isSql -or $VchType -ne 14) {
+            return @{success=$false;error='C51 code lookup is restricted to SQL Receipt pilot.'}
+        }
+        $verified=Resolve-BCPdcC51ReceiptByCode -VchCode $RequestedVchCode -VchNo $VchNo `
+            -VchSeries $VchSeries -VchDate $VchDate -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if (-not $verified.success) {return @{success=$false;error=[string]$verified.error}}
+        $vchCode=[int]$verified.vchCode
+        $verifiedNumber=[string]$verified.vchNo
+    } elseif ($isSql) {
         # -- SQL PATH: Resolve VchCode natively using direct SQL connection --
         $dirConn = Get-FastVoucherDirectConnection -InstanceId $InstanceId -CompanyCode $CompanyCode
         if ($null -eq $dirConn) { return @{ success = $false; error = "Could not build direct database connection" } }
@@ -1158,7 +1231,8 @@ function Get-AccountVoucherDetail {
             success = $true
             data = @{
                 vchType   = $VchType
-                vchNo     = $VchNo
+                vchCode   = $vchCode
+                vchNo     = $verifiedNumber
                 vchSeries = $VchSeries
                 date      = $vchDateStr
                 narration = $narration

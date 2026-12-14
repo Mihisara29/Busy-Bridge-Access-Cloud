@@ -122,8 +122,14 @@ ORDER BY T.[Date] DESC, T.[VchCode] DESC
 
                     $vNo = ""
                     try { if ($rdr["VchNo"] -ne [DBNull]::Value) { $vNo = [string]$rdr["VchNo"] } } catch {}
+                    # C51: VchNo is the native visible number. AutoVchNo=0 is not a number.
+                    # Do not fabricate '0' for Receipt series configured without numbers.
                     if ([string]::IsNullOrWhiteSpace($vNo)) {
-                        try { if ($rdr["AutoVchNo"] -ne [DBNull]::Value) { $vNo = [string]$rdr["AutoVchNo"] } } catch {}
+                        if ($VchType -eq 14 -and $InstanceId -ieq 'instance_2' -and $CompanyCode -ieq 'Comp0005') {
+                            $vNo = ''
+                        } else {
+                            try { if ($rdr['AutoVchNo'] -ne [DBNull]::Value -and [int]$rdr['AutoVchNo'] -gt 0) { $vNo=[string]$rdr['AutoVchNo'] } } catch {}
+                        }
                     }
 
                     $dateText = ""
@@ -136,6 +142,7 @@ ORDER BY T.[Date] DESC, T.[VchCode] DESC
 
                     $rows.Add([ordered]@{
                         vchNo = $vNo.Trim()
+                        vchCode = $vchCode
                         vchSeries = ([string]$rdr["SeriesName"]).Trim()
                         date = $dateText
                         party = ([string]$rdr["PartyName"]).Trim()
@@ -364,6 +371,7 @@ WHERE T2.[VchCode] IN ($codeSql) AND T2.[RecType] IN (1,2)
 
                     $vouchers += @{
                         vchNo = $vNo
+                        vchCode = $vchCode
                         vchSeries = $seriesName
                         date = $strDate
                         party = $partyName

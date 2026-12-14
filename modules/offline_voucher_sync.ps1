@@ -1,4 +1,4 @@
-﻿# modules/offline_voucher_sync.ps1
+# modules/offline_voucher_sync.ps1
 # -----------------------------------------------------------------------------
 # BusyCloud Local Voucher Synchronization (NEW implementation)
 #
@@ -2973,6 +2973,15 @@ function Invoke-OfflineVoucherReconciliation {
                 error='Only the original BUSY user can reconcile this local transaction.'}
         }
 
+        # E19F2U: a Web Approval reservation is NOT a native posting attempt.
+        # Never run native-number reconciliation or overwrite its Phase.
+        if (([string]$record.Phase).Trim().StartsWith('WEB_APPROVAL', [System.StringComparison]::OrdinalIgnoreCase) -or
+            $status -eq 'WEB_QUEUED') {
+            return @{success=$false;httpStatus=409;reviewRequired=$true;
+                errorCode='WEB_APPROVAL_HANDOFF_NOT_NATIVE';nativeCreateAttempted=$false;
+                error='This local identity was reserved for Web Approval, not native posting. Use the read-only Check Web Approval action. Do not Sync, Repair, or recreate it.'}
+        }
+
         if ($status -eq 'SYNCED') {
             return @{
                 success = $true
@@ -3354,6 +3363,14 @@ function Invoke-OfflineVoucherRepair {
         }
 
         $status = ([string]$record.Status).Trim().ToUpperInvariant()
+        # E19F2U: never reinterpret a Web Approval queue claim as a native
+        # repair candidate. This endpoint must perform no native modification.
+        if (([string]$record.Phase).Trim().StartsWith('WEB_APPROVAL', [System.StringComparison]::OrdinalIgnoreCase) -or
+            $status -eq 'WEB_QUEUED') {
+            return @{success=$false;httpStatus=409;reviewRequired=$true;
+                errorCode='WEB_APPROVAL_HANDOFF_NOT_NATIVE';nativeCreateAttempted=$false;
+                error='This voucher belongs to Web Approval. Repair BUSY is unavailable; check the Web Approval queue and reconcile manually.'}
+        }
         if ($status -eq 'SYNCED') {
             return @{
                 success=$true
@@ -3755,6 +3772,354 @@ function Invoke-OfflineVoucherCurrentAccessChecks {
 # Main orchestration function called by routes.ps1
 # -----------------------------------------------------------------------------
 
+# E19F1: Read the CURRENT authenticated company approval policy; never infer NONE.
+# This is informational for the GET route and authoritative for the sync guard.
+# No COM calls, voucher creation, or approval submissions happen here.
+function Get-OfflineSaleApprovalPolicyE19F1 {
+    param(
+        [Parameter(Mandatory=$true)][string]$InstanceId,
+        [Parameter(Mandatory=$true)][string]$CompanyCode
+    )
+
+    if (-not (Get-Command Get-VoucherApprovalConfig -CommandType Function -ErrorAction SilentlyContinue)) {
+        return @{ success=$false; httpStatus=503;
+            errorCode='OFFLINE_APPROVAL_CONFIG_NOT_LOADED';
+            error='Current BUSY Sale approval settings could not be verified.' }
+    }
+
+    try {
+        $config = Get-VoucherApprovalConfig -VchType 9 -InstanceId $InstanceId -CompanyCode $CompanyCode
+    }
+    catch {
+        return @{ success=$false; httpStatus=503;
+            errorCode='OFFLINE_APPROVAL_CONFIG_READ_FAILED';
+            error='Current BUSY Sale approval settings could not be read.' }
+    }
+
+    if ($null -eq $config -or -not $config.success -or $null -eq $config.data) {
+        return @{ success=$false; httpStatus=503;
+            errorCode='OFFLINE_APPROVAL_CONFIG_READ_FAILED';
+            error='Current BUSY Sale approval settings are unavailable.' }
+    }
+
+    # Explicit 0 is a valid value. Missing, null, nonnumeric and unknown values
+    # must NEVER silently fall back to No Approval.
+    $rawMode = Get-OfflineSyncPropertyValue -Object $config.data -Names @('approval_mode_value') -DefaultValue $null
+    $mode = -1
+    if ($null -eq $rawMode -or
+        -not [int]::TryParse(([string]$rawMode).Trim(), [ref]$mode) -or
+        $mode -notin @(0,1,2,3)) {
+        return @{ success=$false; httpStatus=409;
+            errorCode='OFFLINE_APPROVAL_MODE_UNVERIFIED';
+            error='BUSY Sale approval mode is missing or invalid. Native posting refused.' }
+    }
+
+    $names = @('NONE','BUSY','WEB','BOTH')
+    return @{
+        success = $true
+        vchType = 9
+        approvalModeValue = $mode
+        approvalMode = $names[$mode]
+        capturedAtUtc = ([datetime]::UtcNow.ToString('o'))
+        currentCompanyVerified = $true
+        directNativeSyncAllowed = ($mode -in @(0,1))
+        requiresWebApproval = ($mode -in @(2,3))
+        # Live Web Approval exists, but a separate idempotent LOCAL handoff is
+        # not yet implemented or authorized by E19F1.
+        offlineWebHandoffEnabled = $false
+    }
+}
+
+# E19F2: Web Approval handoff is separate from native BUSY posting.
+# Authenticated company/user is supplied by the Main route, never by the browser.
+function Get-OfflineWebApprovalStateE19F2 {
+    param(
+        [Parameter(Mandatory=$true)][string]$LocalId,
+        [Parameter(Mandatory=$true)][string]$UserName,
+        [Parameter(Mandatory=$true)][string]$InstanceId,
+        [Parameter(Mandatory=$true)][string]$CompanyCode
+    )
+    $parsed = [guid]::Empty
+    if (-not [guid]::TryParse($LocalId, [ref]$parsed)) {
+        return @{success=$false; httpStatus=400; errorCode='INVALID_LOCAL_GUID';error='A GUID localId is required for Web Approval.'}
+    }
+    if (-not (Get-Command Get-WebApprovalFiscalDbContext -CommandType Function -ErrorAction SilentlyContinue)) {
+        return @{success=$false;httpStatus=503;errorCode='WEB_APPROVAL_STORAGE_NOT_LOADED';error='Web Approval storage is unavailable.'}
+    }
+    $ctx = $null
+    try {
+        $ctx = Get-WebApprovalFiscalDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
+        $row = Get-WebApprovalExistingSubmission -Context $ctx -Id $parsed.ToString()
+        if ($null -eq $row) { return @{success=$true;exists=$false;localId=$parsed.ToString()} }
+        if (-not ([string]$row.submittedBy).Trim().Equals($UserName.Trim(), [System.StringComparison]::OrdinalIgnoreCase)) {
+            return @{success=$false;httpStatus=409;errorCode='WEB_APPROVAL_OWNER_MISMATCH';error='This approval identity belongs to another authenticated user.'}
+        }
+        return @{success=$true;exists=$true;localId=$parsed.ToString();
+            webApprovalId=$parsed.ToString();
+            webApprovalReference=('WA-'+$parsed.ToString('N').Substring(0,8).ToUpperInvariant());
+            approvalStatus=[string]$row.approvalStatus;
+            syncStatus=[string]$row.syncStatus;
+            payloadHash=[string]$row.payloadHash}
+    }
+    catch {
+        return @{success=$false;httpStatus=503;errorCode='WEB_APPROVAL_LOOKUP_FAILED';error='Could not verify whether this local voucher already entered Web Approval.'}
+    }
+    finally { if ($null -ne $ctx) { Close-WebApprovalDbContext -Context $ctx } }
+}
+
+function Set-OfflineWebApprovalLedgerStateE19F2 {
+    param(
+        [Parameter(Mandatory=$true)]$Connection,
+        [Parameter(Mandatory=$true)][bool]$IsSqlServer,
+        [Parameter(Mandatory=$true)][string]$LocalId,
+        [Parameter(Mandatory=$true)][string]$InstanceId,
+        [Parameter(Mandatory=$true)][string]$CompanyCode,
+        [Parameter(Mandatory=$true)][string]$ProcessingToken,
+        [ValidateSet('WEB_QUEUED','REVIEW_REQUIRED')][string]$NewStatus,
+        [string]$ErrorMessage = ''
+    )
+    $phase = if ($NewStatus -eq 'WEB_QUEUED') {'WEB_APPROVAL_QUEUED'} else {'WEB_APPROVAL_REVIEW'}
+    $sql = @"
+UPDATE [$script:OfflineSyncLedgerTable]
+SET [Status]=@Status,[Phase]=@Phase,[ProcessingToken]=NULL,
+    [CanRetry]=0,[ErrorMessage]=@ErrorMessage,[UpdatedAt]=@UpdatedAt
+WHERE [LocalId]=@LocalId AND [InstanceId]=@InstanceId AND [CompanyCode]=@CompanyCode
+  AND [Status]='PROCESSING' AND [ProcessingToken]=@ProcessingToken
+"@
+    $safeMessage = if ($ErrorMessage) { [string]$ErrorMessage } else { $null }
+    return Invoke-OfflineSyncNonQuery -Connection $Connection -IsSqlServer $IsSqlServer -Sql $sql -Parameters @{
+        Status=$NewStatus;Phase=$phase;ErrorMessage=$safeMessage;
+        UpdatedAt=Get-Date;LocalId=$LocalId;InstanceId=$InstanceId;
+        CompanyCode=$CompanyCode;ProcessingToken=$ProcessingToken
+    }
+}
+
+# Atomic reservation: the FIRST ledger INSERT is already tagged Web Approval.
+# A crash at any point can never leave an ordinary native-retryable VALIDATING row.
+function Add-OfflineWebApprovalLedgerReservationE19F2 {
+    param(
+        [Parameter(Mandatory=$true)]$Connection,
+        [Parameter(Mandatory=$true)][bool]$IsSqlServer,
+        [Parameter(Mandatory=$true)]$Data,
+        [Parameter(Mandatory=$true)][string]$InstanceId,
+        [Parameter(Mandatory=$true)][string]$CompanyCode,
+        [Parameter(Mandatory=$true)][string]$UserName,
+        [Parameter(Mandatory=$true)][string]$RequestHash,
+        [Parameter(Mandatory=$true)][string]$ProcessingToken
+    )
+    $sql=@"
+INSERT INTO [$script:OfflineSyncLedgerTable]
+([LocalId],[InstanceId],[CompanyCode],[UserName],[VchType],[VchSeries],
+ [RequestedVchNo],[Status],[Phase],[ProcessingToken],[RequestHash],
+ [RequestPayload],[CanRetry],[AttemptCount],[CreatedAt],[UpdatedAt])
+VALUES (@LocalId,@InstanceId,@CompanyCode,@UserName,9,@VchSeries,
+ @RequestedVchNo,'PROCESSING','WEB_APPROVAL_HANDOFF',@ProcessingToken,@RequestHash,
+ @RequestPayload,0,1,@CreatedAt,@UpdatedAt)
+"@
+    $now=Get-Date
+    return Invoke-OfflineSyncNonQuery -Connection $Connection -IsSqlServer $IsSqlServer -Sql $sql -Parameters @{
+        LocalId=([string]$Data.localId).Trim();InstanceId=$InstanceId;CompanyCode=$CompanyCode;
+        UserName=$UserName;VchSeries=([string]$Data.requestedVchSeries).Trim();
+        RequestedVchNo=([string]$Data.requestedVchNo).Trim();
+        ProcessingToken=$ProcessingToken;RequestHash=$RequestHash;
+        RequestPayload=($Data | ConvertTo-Json -Depth 100 -Compress);
+        CreatedAt=$now;UpdatedAt=$now
+    }
+}
+
+function Invoke-OfflineSaleWebApprovalHandoffE19F2 {
+    param(
+        [Parameter(Mandatory=$true)]$Data,
+        [Parameter(Mandatory=$true)]$AuthResult,
+        [Parameter(Mandatory=$true)][string]$InstanceId,
+        [Parameter(Mandatory=$true)][string]$CompanyCode
+    )
+    $userName=([string]$AuthResult.user.name).Trim()
+    if (-not $userName) {return @{success=$false;httpStatus=401;errorCode='AUTH_REQUIRED';error='BUSY login is required.'}}
+    $localId=([string]$Data.localId).Trim()
+    $guid=[guid]::Empty
+    if (-not [guid]::TryParse($localId,[ref]$guid)) {
+        return @{success=$false;httpStatus=400;errorCode='INVALID_LOCAL_GUID';error='Only immutable GUID local voucher identities can enter Web Approval.'}
+    }
+    $localId=$guid.ToString()
+    if (([string]$Data.localId).Trim() -cne $localId) {
+        return @{success=$false;httpStatus=400;errorCode='NONCANONICAL_LOCAL_GUID';error='localId must use the original canonical UUID format.'}
+    }
+    # Require scope hints to EXACTLY match the authenticated server context.
+    # They never select the database; they only prevent stale-tab cross-company
+    # posting while the global browser token changes.
+    $clientInstance=([string]$Data.instanceId).Trim()
+    $clientCompany=([string]$Data.companyCode).Trim()
+    $claimedUser=([string]$Data.userName).Trim()
+    if (-not $clientInstance -or -not $clientCompany -or -not $claimedUser -or
+        -not $clientInstance.Equals($InstanceId,[System.StringComparison]::OrdinalIgnoreCase) -or
+        -not $clientCompany.Equals($CompanyCode,[System.StringComparison]::OrdinalIgnoreCase) -or
+        -not $claimedUser.Equals($userName,[System.StringComparison]::OrdinalIgnoreCase)) {
+        return @{success=$false;httpStatus=403;errorCode='LOCAL_SCOPE_MISMATCH';error='Local voucher does not match the active verified BUSY instance, company and user.'}
+    }
+    $validation=Test-OfflineVoucherSyncRequest -Data $Data
+    if (-not $validation.success) {return $validation}
+    $policy=Get-OfflineSaleApprovalPolicyE19F1 -InstanceId $InstanceId -CompanyCode $CompanyCode
+    if (-not $policy.success) {return $policy}
+    if ([int]$policy.approvalModeValue -notin @(2,3)) {
+        return @{success=$false;httpStatus=409;errorCode='WEB_APPROVAL_MODE_NOT_ACTIVE';error='The current authoritative Sale policy does not require Web Approval. No submission was created.'}
+    }
+    $requestHash=Get-OfflineSyncRequestHash -Data $Data
+    $prior=Get-OfflineWebApprovalStateE19F2 -LocalId $localId -UserName $userName -InstanceId $InstanceId -CompanyCode $CompanyCode
+    if (-not $prior.success) {return $prior}
+
+    $ctx=$null
+    $connection=$null
+    $token=[guid]::NewGuid().ToString('N')
+    $claimed=$false
+    $ledgerRow=$null
+    try {
+        $ctx=Get-BusyCloudFastConfigDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if ($null -eq $ctx -or $null -eq $ctx.connection) {throw 'Current company database unavailable.'}
+        $connection=$ctx.connection
+        $isSqlServer=([int]$ctx.dbType -eq 1)
+        Ensure-OfflineSyncLedger -Connection $connection -IsSqlServer $isSqlServer
+        $ledgerRow=Get-OfflineSyncLedgerRecord -Connection $connection -IsSqlServer $isSqlServer `
+            -LocalId $localId -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if ($null -ne $ledgerRow) {
+            $ledgerHash=([string]$ledgerRow.RequestHash).Trim()
+            $ledgerUser=([string]$ledgerRow.UserName).Trim()
+            if ($ledgerHash -ne $requestHash -or -not $ledgerUser.Equals($userName,[System.StringComparison]::OrdinalIgnoreCase)) {
+                return @{success=$false;httpStatus=409;errorCode='LOCAL_IDENTITY_CONFLICT';error='Existing native/approval ledger identity differs from this request. Manual review required.'}
+            }
+            if ($prior.exists -and ([string]$ledgerRow.Phase).StartsWith('WEB_APPROVAL')) {
+                return @{success=$true;queuedForWebApproval=$true;duplicate=$true;
+                    webApprovalId=$prior.webApprovalId;webApprovalReference=$prior.webApprovalReference;
+                    approvalStatus=$prior.approvalStatus;syncStatus=$prior.syncStatus;
+                    nativeCreateAttempted=$false;localId=$localId}
+            }
+            return @{success=$false;httpStatus=409;reviewRequired=$true;
+                errorCode='LOCAL_NATIVE_LEDGER_ALREADY_USED';
+                error='This local identity has an existing native synchronization or unresolved handoff ledger. No Web Approval submission was attempted.'}
+        }
+        if ($prior.exists) {
+            return @{success=$false;httpStatus=409;reviewRequired=$true;
+                errorCode='WEB_QUEUE_WITHOUT_LEDGER';error='Web Approval already contains this identity but no matching offline ledger exists. Check the approval record before proceeding.'}
+        }
+
+        # Preflight BEFORE reserving the irreversible cross-workflow identity.
+        $role=Get-WebApprovalUserRole -UserName $userName -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if (-not $role.success) {return @{success=$false;httpStatus=503;errorCode='WEB_ROLE_UNAVAILABLE';error='Current Web Approval role could not be verified.'}}
+        if ([int]$role.data.role -ne $script:WebApprovalRoleSalesman) {
+            return @{success=$false;httpStatus=403;errorCode='WEB_SALESMAN_REQUIRED';error='LIVE Web Approval requires this account to have the SALESMAN workflow role.'}
+        }
+        $managers=Get-WebApprovalManagersForSalesman -SalesmanUserName $userName -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if (-not $managers.success -or @($managers.data.managers | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count -eq 0) {
+            return @{success=$false;httpStatus=409;errorCode='WEB_MANAGERS_REQUIRED';error='At least one assigned Sales Manager is required.'}
+        }
+        $location=Get-WebApprovalSubmissionLocation -Data $Data -MaximumAccuracyMetres 150 -EnforceMaximumAccuracy $false
+        if (-not $location.success) {return $location}
+
+        # E19F2U: Mirror LIVE's mandatory BUSY Salesman lookup BEFORE any
+        # cross-workflow ledger reservation. An unassigned SALES-role user
+        # must receive a deterministic permission denial, not a durable
+        # REVIEW_REQUIRED ledger that falsely implies a posting attempt.
+        if (-not (Get-Command Get-SalesmanAssignmentForAuthUser -CommandType Function -ErrorAction SilentlyContinue) -or
+            -not (Get-Command Resolve-LiveSalesmanMaster -CommandType Function -ErrorAction SilentlyContinue)) {
+            return @{success=$false;httpStatus=503;errorCode='WEB_SALESMAN_PREFLIGHT_UNAVAILABLE';
+                error='BUSY Salesman assignment verification is unavailable. Web Approval was not attempted.'}
+        }
+        $assigned=Get-SalesmanAssignmentForAuthUser -AuthResult $AuthResult -VchType 9 `
+            -InstanceId $InstanceId -CompanyCode $CompanyCode -RequireAuth $true
+        if (-not $assigned.success) {
+            return @{success=$false;httpStatus=503;errorCode='WEB_APPROVAL_SALESMAN_ASSIGNMENT_READ_FAILED';
+                error='Could not verify this BUSY user Salesman assignment. Web Approval was not attempted.'}
+        }
+        if ($null -eq $assigned.assignment) {
+            return @{success=$false;httpStatus=403;errorCode='WEB_APPROVAL_SALESMAN_ASSIGNMENT_REQUIRED';
+                error='A BUSY Salesman must be assigned to the signed-in user for Sales vouchers before Web Approval submission. Web Approval was not attempted.'}
+        }
+        $nativeSalesman=Resolve-LiveSalesmanMaster -Code ([int]$assigned.assignment.code) `
+            -Name ([string]$assigned.assignment.name) -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if (-not $nativeSalesman.success) {
+            return @{success=$false;httpStatus=503;errorCode='WEB_APPROVAL_SALESMAN_MASTER_READ_FAILED';
+                error='Assigned BUSY Salesman master could not be verified. Web Approval was not attempted.'}
+        }
+        if (-not $nativeSalesman.found) {
+            return @{success=$false;httpStatus=409;errorCode='WEB_APPROVAL_SALESMAN_ASSIGNMENT_INVALID';
+                error='Assigned BUSY Salesman no longer exists. Ask an administrator to update the assignment. No approval submission was attempted.'}
+        }
+
+        $payload=Copy-OfflineSyncObject -Object $Data.payload
+        $payload | Add-Member -MemberType NoteProperty -Name 'vchType' -Value 9 -Force
+        $payload | Add-Member -MemberType NoteProperty -Name 'vchSeries' -Value ([string]$validation.series) -Force
+        $payload | Add-Member -MemberType NoteProperty -Name 'date' -Value ([string]$validation.voucherDate) -Force
+        $payload | Add-Member -MemberType NoteProperty -Name 'bridgeUserName' -Value $userName -Force
+        $payload | Add-Member -MemberType NoteProperty -Name 'clientRequestId' -Value $localId -Force
+        $payload | Add-Member -MemberType NoteProperty -Name 'location' -Value $Data.location -Force
+        $access=Invoke-OfflineVoucherCurrentAccessChecks -AuthResult $AuthResult -Payload $payload `
+            -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if (-not $access.success) {return $access}
+        $payload=Normalize-OfflineVoucherPostingPayload -Payload $access.data
+
+        # Claim the SAME native idempotency ledger used by /sync. This makes a
+        # concurrent native create and approval submission mutually exclusive.
+        try {
+            $reservation=Add-OfflineWebApprovalLedgerReservationE19F2 -Connection $connection -IsSqlServer $isSqlServer `
+                -Data $Data -InstanceId $InstanceId -CompanyCode $CompanyCode -UserName $userName `
+                -RequestHash $requestHash -ProcessingToken $token
+            if ([int]$reservation -ne 1) {throw 'Web Approval ledger reservation did not insert exactly one identity.'}
+            $claimed=$true
+        }
+        catch {
+            return @{success=$false;httpStatus=409;reviewRequired=$true;
+                errorCode='WEB_HANDOFF_IDENTITY_CLAIM_CONFLICT';error='Another native or Web Approval operation claimed this voucher identity. Review its result before retrying.'}
+        }
+
+        # Reuses LIVE's role/assignment/manager checks and its atomic Web
+        # Approval + action + notification transaction. NO Create-Voucher call.
+        $routing=Invoke-WebApprovalVoucherCreateRouting -AuthResult $AuthResult -Data $payload `
+            -InstanceId $InstanceId -CompanyCode $CompanyCode -RequireAuth $true
+        if (-not $routing.handled -or -not $routing.success -or -not $routing.result.success -or
+            -not $routing.result.queuedForWebApproval) {
+            $details='Web Approval was not confirmed by the LIVE routing service.'
+            if ($null -ne $routing.result -and $routing.result.error) {$details=[string]$routing.result.error}
+            [void](Set-OfflineWebApprovalLedgerStateE19F2 -Connection $connection -IsSqlServer $isSqlServer `
+                -LocalId $localId -InstanceId $InstanceId -CompanyCode $CompanyCode `
+                -ProcessingToken $token -NewStatus 'REVIEW_REQUIRED' -ErrorMessage $details)
+            return @{success=$false;httpStatus=409;reviewRequired=$true;nativeCreateAttempted=$false;
+                errorCode='WEB_APPROVAL_HANDOFF_UNCONFIRMED';error=$details}
+        }
+        $committed=Set-OfflineWebApprovalLedgerStateE19F2 -Connection $connection -IsSqlServer $isSqlServer `
+            -LocalId $localId -InstanceId $InstanceId -CompanyCode $CompanyCode `
+            -ProcessingToken $token -NewStatus 'WEB_QUEUED'
+        if ([int]$committed -ne 1) {
+            return @{success=$false;httpStatus=409;reviewRequired=$true;nativeCreateAttempted=$false;
+                webApprovalId=[string]$routing.result.webApprovalId;
+                errorCode='WEB_QUEUE_LEDGER_ACK_UNCERTAIN';
+                error='Web Approval accepted the voucher, but the offline ledger acknowledgement was not saved. Use Check Web Approval. Do not resubmit.'}
+        }
+        return @{success=$true;queuedForWebApproval=$true;duplicate=[bool]$routing.result.duplicate;
+            localId=$localId;webApprovalId=[string]$routing.result.webApprovalId;
+            webApprovalReference=[string]$routing.result.webApprovalReference;
+            approvalStatus=[string]$routing.result.approvalStatus;
+            syncStatus=[string]$routing.result.syncStatus;
+            nativeCreateAttempted=$false;
+            message='LOCAL Sale queued for Web Approval. No native BUSY voucher created.'}
+    }
+    catch {
+        if ($claimed) {
+            try {
+                [void](Set-OfflineWebApprovalLedgerStateE19F2 -Connection $connection `
+                    -IsSqlServer ([int]$ctx.dbType -eq 1) -LocalId $localId -InstanceId $InstanceId `
+                    -CompanyCode $CompanyCode -ProcessingToken $token -NewStatus 'REVIEW_REQUIRED' `
+                    -ErrorMessage 'Web Approval handoff encountered an unknown outcome; investigate by localId.')
+            } catch {}
+        }
+        return @{success=$false;httpStatus=503;reviewRequired=[bool]$claimed;nativeCreateAttempted=$false;
+            errorCode='WEB_HANDOFF_UNCERTAIN';
+            error='Web Approval submission could not be verified. Do not resubmit without checking the approval queue.'}
+    }
+    finally {
+        if ($null -ne $connection) {try {$connection.Close()}catch{};try {$connection.Dispose()}catch{}}
+    }
+}
+
 function Invoke-OfflineVoucherSync {
     param(
         [Parameter(Mandatory = $true)]$Data,
@@ -3762,6 +4127,12 @@ function Invoke-OfflineVoucherSync {
         [Parameter(Mandatory = $true)][string]$InstanceId,
         [Parameter(Mandatory = $true)][string]$CompanyCode
     )
+
+    # E12 native-company Purchase path; Sale remains unchanged.
+    if ([int](Get-OfflineSyncPropertyValue -Object $Data -Names @('vchType') -DefaultValue 0) -eq 2) {
+        return Invoke-OfflinePurchaseFastTrackE5 -Data $Data -AuthResult $AuthResult `
+            -InstanceId $InstanceId -CompanyCode $CompanyCode
+    }
 
     $validation = Test-OfflineVoucherSyncRequest -Data $Data
     if (-not $validation.success) {
@@ -3846,6 +4217,29 @@ function Invoke-OfflineVoucherSync {
             -LocalId ([string]$Data.localId).Trim() `
             -InstanceId $InstanceId `
             -CompanyCode $CompanyCode
+
+        # E19F2: never use this permanent localId to create a native voucher
+        # once it has been reserved for Web Approval, regardless of later policy
+        # changes, expired UI state, or a second browser tab.
+        if ($null -ne $record -and (
+            ([string]$record.Phase).StartsWith('WEB_APPROVAL') -or
+            ([string]$record.Status) -eq 'WEB_QUEUED')) {
+            return @{success=$false;httpStatus=409;reviewRequired=$true;
+                errorCode='LOCAL_ID_RESERVED_FOR_WEB_APPROVAL';
+                error='This local voucher identity belongs to Web Approval. Native sync is forbidden. Check its approval record.';
+                nativeCreateAttempted=$false}
+        }
+        if ($null -eq $record) {
+            $webState=Get-OfflineWebApprovalStateE19F2 -LocalId ([string]$Data.localId).Trim() `
+                -UserName $userName -InstanceId $InstanceId -CompanyCode $CompanyCode
+            if (-not $webState.success) {return $webState}
+            if ($webState.exists) {
+                return @{success=$false;httpStatus=409;reviewRequired=$true;
+                    errorCode='LOCAL_WEB_APPROVAL_ALREADY_EXISTS';
+                    error='A Web Approval request already exists for this local ID. Never create a second native voucher.';
+                    nativeCreateAttempted=$false}
+            }
+        }
 
         if ($null -eq $record) {
             try {
@@ -4055,73 +4449,45 @@ function Invoke-OfflineVoucherSync {
         $payload = Normalize-OfflineVoucherPostingPayload `
             -Payload $accessResult.data
 
-        # Web Approval (mode 2) and Web + BUSY Approval (mode 3) must never be
-        # bypassed by the local/offline Sale synchronization path. Offline sync
-        # currently owns a BUSY-create/final-voucher-number contract, while Web
-        # Approval intentionally creates no BUSY voucher until a Sales Manager
-        # approves and explicitly synchronizes it. Stop safely before numbering
-        # or the dangerous Create-Voucher boundary.
-        if (Get-Command Get-VoucherApprovalConfig -ErrorAction SilentlyContinue) {
-            $approvalConfig = Get-VoucherApprovalConfig `
-                -VchType 9 `
-                -InstanceId $InstanceId `
-                -CompanyCode $CompanyCode
-
-            if (-not $approvalConfig.success) {
-                $approvalError = if ($approvalConfig.error) {
-                    [string]$approvalConfig.error
-                }
-                else {
-                    'Could not read the current Sale approval policy.'
-                }
-
-                [void](Set-OfflineSyncLedgerFailed `
-                    -Connection $connection `
-                    -IsSqlServer $isSqlServer `
-                    -Data $Data `
-                    -InstanceId $InstanceId `
-                    -CompanyCode $CompanyCode `
-                    -ProcessingToken $processingToken `
-                    -ErrorMessage $approvalError `
-                    -CanRetry $true)
-
-                return @{
-                    success = $false
-                    httpStatus = 500
-                    errorCode = 'OFFLINE_SYNC_APPROVAL_CONFIG_FAILED'
-                    error = $approvalError
-                }
-            }
-
-            $approvalMode = 0
-            try { $approvalMode = [int]$approvalConfig.data.approval_mode_value } catch {}
-
-            if ($approvalMode -in @(2,3)) {
-                $modeName = if ($approvalMode -eq 3) { 'Web + BUSY Approval' } else { 'Web Approval' }
-                $message = "Sale currently uses $modeName. Local/offline synchronization is blocked so it cannot bypass the Web Approval stage. Submit this transaction through LIVE posting so it enters Web Approval first."
-
-                [void](Set-OfflineSyncLedgerFailed `
-                    -Connection $connection `
-                    -IsSqlServer $isSqlServer `
-                    -Data $Data `
-                    -InstanceId $InstanceId `
-                    -CompanyCode $CompanyCode `
-                    -ProcessingToken $processingToken `
-                    -ErrorMessage $message `
-                    -CanRetry $true)
-
-                return @{
-                    success = $false
-                    httpStatus = 409
-                    canRetry = $true
-                    webApprovalRequired = $true
-                    approvalMode = $approvalMode
-                    approvalModeName = if ($approvalMode -eq 3) { 'BOTH' } else { 'WEB' }
-                    errorCode = 'OFFLINE_SYNC_WEB_APPROVAL_REQUIRED'
-                    error = $message
-                }
+        # E19F1: resolve the current authenticated company approval policy
+        # before numbering or the native Create-Voucher boundary. No fallback
+        # to mode NONE is permitted when the policy resolver fails.
+        $approval = Get-OfflineSaleApprovalPolicyE19F1 -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if (-not $approval.success) {
+            [void](Set-OfflineSyncLedgerFailed `
+                -Connection $connection -IsSqlServer $isSqlServer `
+                -Data $Data -InstanceId $InstanceId -CompanyCode $CompanyCode `
+                -ProcessingToken $processingToken `
+                -ErrorMessage ([string]$approval.error) -CanRetry $true)
+            return @{
+                success=$false; httpStatus=[int]$approval.httpStatus
+                errorCode=[string]$approval.errorCode; error=[string]$approval.error
+                approvalVerified=$false; nativeCreateAttempted=$false
             }
         }
+
+        $approvalMode = [int]$approval.approvalModeValue
+        if ($approvalMode -in @(2,3)) {
+            # Offline Web Approval routing is NOT implemented: never convert
+            # this local Sale into a native BUSY voucher and never pretend it
+            # was queued for manager approval. Keep the immutable local data.
+            $modeName = if ($approvalMode -eq 3) { 'Web + BUSY Approval' } else { 'Web Approval' }
+            $message = "Sale currently uses $modeName. The LOCAL-to-Web-Approval handoff has not been verified; native creation is blocked. Preserve the LOCAL voucher for a future reviewed handoff."
+            [void](Set-OfflineSyncLedgerFailed `
+                -Connection $connection -IsSqlServer $isSqlServer `
+                -Data $Data -InstanceId $InstanceId -CompanyCode $CompanyCode `
+                -ProcessingToken $processingToken -ErrorMessage $message `
+                -CanRetry $true)
+            return @{
+                success=$false; httpStatus=409; canRetry=$true
+                webApprovalRequired=$true; approvalMode=$approvalMode
+                approvalModeName=[string]$approval.approvalMode
+                errorCode='OFFLINE_SYNC_WEB_APPROVAL_REQUIRED'
+                error=$message; nativeCreateAttempted=$false
+            }
+        }
+        # Mode NONE and BUSY use the pre-existing Create-Voucher path, where
+        # BUSY's native approval state must still be independently verified.
 
         Write-Host (
             "  [OFFLINE-SYNC ROWS] normalized items={0} sundries={1}" -f `
@@ -4877,11 +5243,58 @@ function Test-OfflineC156MasterDrivenIntegrity {
        [string]::IsNullOrWhiteSpace($series) -or $series -ine $wantSeries){
         [void]$issues.Add('C192 native date or series mismatch.')
     }
-    $detail=@(Get-C192NativeReadRows -Connection $Connection -IsSqlServer $IsSqlServer -Sql @'
+    # E19F6: E19F5 converts SQL native To-Be-Approved Sale rows 1/2/3 to
+    # 8/9/10 BEFORE this verifier executes. Do not mislabel valid pending
+    # rows as missing simply because the old readback queried 1/2/3 only.
+    # Scope this new classification to the exact E19F5 TEST fiscal company.
+    $e19f6Pilot=($IsSqlServer -and
+        $InstanceId -ieq 'instance_2' -and $CompanyCode -ieq 'Comp0005' -and
+        ([string]$Connection.Database) -ieq 'BusyComp0005_db12026')
+    $c156AccountKind=1; $c156ItemKind=2; $c156SundryKind=3
+    if($e19f6Pilot){
+        $approvalRows=@(Get-C192NativeReadRows -Connection $Connection -IsSqlServer $true -Sql @'
+SELECT [ApprovalStatus] FROM [Tran1] WHERE [VchType]=9 AND [VchCode]=@Code
+'@ -Parameters @{Code=$code})
+        if($approvalRows.Count -ne 1){
+            [void]$issues.Add('E19F6 native Sale approval header not uniquely readable; do not confirm posting.')
+        }else{
+            $nativeStatus=[int]$approvalRows[0].ApprovalStatus
+            if($nativeStatus -eq 2){
+                $c156AccountKind=8; $c156ItemKind=9; $c156SundryKind=10
+            }elseif($nativeStatus -notin @(0,1)){
+                [void]$issues.Add("E19F6 unexpected native Sale approval status $nativeStatus; do not confirm posting.")
+            }
+        }
+    }
+    # Collect all classifications in this verified fiscal context, then
+    # reject mixed/unknown forms instead of quietly dropping bad rows.
+    $detailSql=if($e19f6Pilot){@'
+SELECT [RecType],[SrNo],[MasterCode1],[Value1],[Value2],[Value3],[D5]
+FROM [Tran2] WHERE [VchType]=9 AND [VchCode]=@Code
+ORDER BY [RecType],[SrNo]
+'@}else{@'
 SELECT [RecType],[SrNo],[MasterCode1],[Value1],[Value2],[Value3],[D5]
 FROM [Tran2] WHERE [VchType]=9 AND [VchCode]=@Code AND [RecType] IN (1,2,3)
 ORDER BY [RecType],[SrNo]
-'@ -Parameters @{Code=$code})
+'@}
+    $detail=@(Get-C192NativeReadRows -Connection $Connection -IsSqlServer $IsSqlServer `
+        -Sql $detailSql -Parameters @{Code=$code})
+    if($e19f6Pilot){
+        $unexpected=@($detail | Where-Object {
+            [int]$_.RecType -notin @($c156AccountKind,$c156ItemKind,$c156SundryKind)
+        })
+        if($unexpected.Count -gt 0){
+            $actualKinds=@($detail|ForEach-Object{[int]$_.RecType}|Sort-Object -Unique)
+            [void]$issues.Add('E19F6 mixed or unexpected native Sale record types: '+($actualKinds -join ',')+'. Do not confirm posting.')
+        }
+        # Require all essential sections. The downstream C155 verifier also
+        # checks every ordinal, quantity, amount, code, reference and ledger.
+        foreach($kind in @($c156AccountKind,$c156ItemKind)){
+            if(@($detail|Where-Object{[int]$_.RecType -eq $kind}).Count -eq 0){
+                [void]$issues.Add("E19F6 missing essential Tran2 RecType $kind")
+            }
+        }
+    }
     $refs=@(Get-C192NativeReadRows -Connection $Connection -IsSqlServer $IsSqlServer -Sql @'
 SELECT [RecType],[MasterCode1],[Method],[TranType],[No] AS [RefNo],[Value1],[Date]
 FROM [Tran3] WHERE [VchType]=9 AND [VchCode]=@Code
@@ -4895,9 +5308,9 @@ FROM [Tran3] WHERE [VchType]=9 AND [VchCode]=@Code
         Headers=@([pscustomobject]@{VchType=9;VchNo=([string]$Header.VchNo).Trim();
             Date=$actualDate;Series=$series;MasterCode1=$Header.MasterCode1;
             VchAmtBaseCur=$Header.VchAmtBaseCur})
-        Items=@($detail|Where-Object{[int]$_.RecType -eq 2})
-        Sundries=@($detail|Where-Object{[int]$_.RecType -eq 3})
-        Accounts=@($detail|Where-Object{[int]$_.RecType -eq 1})
+        Items=@($detail|Where-Object{[int]$_.RecType -eq $c156ItemKind})
+        Sundries=@($detail|Where-Object{[int]$_.RecType -eq $c156SundryKind})
+        Accounts=@($detail|Where-Object{[int]$_.RecType -eq $c156AccountKind})
         References=$normalizedRefs
     }
     $result=Test-C155MasterDrivenSaleSnapshot -Plan $plan -Native $native `
@@ -5515,6 +5928,512 @@ FROM [Tran3] WHERE [VchType]=2 AND [VchCode]=@Code
 }
 
 
+# -----------------------------------------------------------------------------
+# E5 FAST-TRACK: MANUAL ONE-SHOT SIMPLE PURCHASE (Comp0005 TEST / fiscal 2026).
+# This is NOT enabled by default, not an automatic sync, and not suitable for
+# Purchase bills with sundries, Against references, partial payments, or other
+# accounting not present in the verified native historical Purchase fixture.
+# Keep exactly one native COM attempt and fail closed on ambiguous outcomes.
+# -----------------------------------------------------------------------------
+# E8M: pure, read-only validation of the original manual voucher number.
+# This function performs NO database, ledger, network, or COM actions.
+# For auto-numbered series it is not called; the live native next number wins.
+function Test-E8OriginalManualPurchaseNumber {
+    param([Parameter(Mandatory=$true)]$Data)
+    $original = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('requestedVchNo') -DefaultValue '')).Trim()
+    $payload = Get-OfflineSyncPropertyValue -Object $Data -Names @('payload') -DefaultValue $null
+    $captured = ([string](Get-OfflineSyncPropertyValue -Object $payload -Names @('vchNo') -DefaultValue '')).Trim()
+    if (-not $original -or -not $captured) {
+        return @{ success=$false; errorCode='E8_MANUAL_NUMBER_REQUIRED';
+            error='For a native manual-number Purchase series, enter a voucher number when first saving LOCAL.' }
+    }
+    if ($original.Length -gt 50 -or $original -match '[\x00-\x1f]' -or
+        $captured.Length -gt 50 -or $captured -match '[\x00-\x1f]') {
+        return @{ success=$false; errorCode='E8_MANUAL_NUMBER_INVALID';
+            error='Original manual Purchase voucher number has invalid characters or length.' }
+    }
+    if ($original -cne $captured) {
+        return @{ success=$false; errorCode='E8_MANUAL_NUMBER_CHANGED';
+            error='Original manual Purchase number differs from the immutable LOCAL voucher snapshot.' }
+    }
+    return @{ success=$true; vchNo=$original }
+}
+
+function Invoke-OfflinePurchaseFastTrackE5 {
+    param(
+        [Parameter(Mandatory=$true)]$Data,
+        [Parameter(Mandatory=$true)]$AuthResult,
+        [Parameter(Mandatory=$true)][string]$InstanceId,
+        [Parameter(Mandatory=$true)][string]$CompanyCode
+    )
+
+    $localId = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('localId') -DefaultValue '')).Trim()
+    $deny = {
+        param([string]$Code, [string]$Message, [int]$Status = 422)
+        return @{ success=$false; created=$false; nativeSaveAttempted=$false;
+            retryable=$false; canRetry=$false; httpStatus=$Status;
+            errorCode=$Code; error=$Message; localId=$localId }
+    }
+
+    # E12: Universal native Purchase synchronization. Authority comes from the
+    # authenticated server-side instance/company/user, live BUY settings and
+    # the durable per-company ledger -- NEVER from company code or env flags.
+    # Only NEW, explicitly marked LOCAL Purchase records enter auto queue;
+    # existing drafts and REVIEW_REQUIRED identities remain ineligible.
+    $intent = [string](Get-OfflineSyncPropertyValue -Object $Data -Names @('e5ExplicitOneShot') -DefaultValue '')
+    $isE8Auto = ($intent -cin @('PURCHASE_NATIVE_AUTO_V1','PURCHASE_COMP0005_AUTO_V1'))
+    if ($isE8Auto) {
+        if ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('e8NewPurchaseAutoRecord') -DefaultValue '') -cne 'NEW_LOCAL_PURCHASE_V1') {
+            return (& $deny 'PURCHASE_NEW_LOCAL_MARKER_REQUIRED' 'Original new-LOCAL-Purchase eligibility marker missing.' 403)
+        }
+    } elseif ($intent -cnotin @('PURCHASE_NATIVE_MANUAL_V1','PURCHASE_COMP0005_MANUAL')) {
+        return (& $deny 'PURCHASE_SYNC_INTENT_REQUIRED' 'New-LOCAL-Purchase auto or explicit manual sync intent required.' 403)
+    }
+    $previewOnly = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('e5PilotPreviewOnly') -DefaultValue '') -ceq 'READ_ONLY')
+    if ($localId.Length -lt 8 -or $localId.Length -gt 100 -or $localId -match '[\x00-\x1f]') {
+        return (& $deny 'E5_LOCAL_ID_INVALID' 'Original immutable localId is required.' 400)
+    }
+    $user = Get-OfflineSyncPropertyValue -Object $AuthResult -Names @('user') -DefaultValue $null
+    $userName = ([string](Get-OfflineSyncPropertyValue -Object $user -Names @('name') -DefaultValue '')).Trim()
+    if (-not $userName) {
+        return (& $deny 'AUTH_REQUIRED' 'Log in to the original BUSY user before this manual sync.' 401)
+    }
+    # The request contains only the immutable local snapshot, not a fresh form.
+    # These scope fields are included by our manual browser helper. Never trust
+    # them to select a company, but reject a mismatch with the auth context.
+    if (([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('instanceId') -DefaultValue '')).Trim() -cne $InstanceId -or
+        ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('companyCode') -DefaultValue '')).Trim() -cne $CompanyCode -or
+        ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('userName') -DefaultValue '')).Trim() -cne $userName) {
+        return (& $deny 'E5_SCOPE_MISMATCH' 'Original LOCAL user/company does not match authenticated context.' 403)
+    }
+    # E6: existing LOCAL drafts retain their immutable requested series. Only an
+    # explicitly selected native Purchase series can be used as a posting
+    # destination. Scope and source snapshot are still kept in the ledger.
+    $sourceSeries = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('requestedVchSeries') -DefaultValue '')).Trim()
+    $nativeSeriesChoice = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('e6NativeSeries') -DefaultValue '')).Trim()
+    $effectiveData = Copy-OfflineSyncObject -Object $Data
+    $explicitNativeNo = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('e6NativeVoucherNo') -DefaultValue '')).Trim()
+    if ($explicitNativeNo -and -not $nativeSeriesChoice) {
+        return (& $deny 'E6_NUMBER_WITHOUT_SERIES' 'Explicit native number requires an explicitly selected native Purchase series.')
+    }
+    if ($isE8Auto -and ($nativeSeriesChoice -or $explicitNativeNo)) {
+        return (& $deny 'E8_SERIES_OVERRIDE_FORBIDDEN' 'Automatic Purchase must use the immutable LOCAL-selected native series; no posting-time override.' 422)
+    }
+    if ($explicitNativeNo.Length -gt 50 -or $explicitNativeNo -match '[\x00-\x1f]') {
+        return (& $deny 'E6_INVALID_NATIVE_NUMBER' 'Invalid native Purchase voucher number.')
+    }
+    if ($nativeSeriesChoice) {
+        if (-not $sourceSeries -or $nativeSeriesChoice.Length -gt 100 -or
+            $nativeSeriesChoice -match '[\x00-\x1f]' -or $nativeSeriesChoice -ieq $sourceSeries) {
+            return (& $deny 'E6_NATIVE_SERIES_OVERRIDE_INVALID' 'Destination series must be an explicitly different native Purchase series.')
+        }
+        $effectiveData | Add-Member -MemberType NoteProperty -Name requestedVchSeries -Value $nativeSeriesChoice -Force
+        $effectiveData.payload | Add-Member -MemberType NoteProperty -Name vchSeries -Value $nativeSeriesChoice -Force
+        if ($explicitNativeNo) {
+            $effectiveData | Add-Member -MemberType NoteProperty -Name requestedVchNo -Value $explicitNativeNo -Force
+        }
+    }
+    $structure = Test-OfflinePurchaseDraftPreviewE1 -Data $effectiveData `
+        -AuthResult $AuthResult -InstanceId $InstanceId -CompanyCode $CompanyCode
+    if (-not $structure.success) {
+        return (& $deny 'E5_STRUCTURE_INVALID' (@($structure.errors) -join '; '))
+    }
+    # E8D: structural / SQL date keys are ISO (yyyy-MM-dd), but BUSY's native
+    # SaveVchFromXML Date and new-reference DueDate must use dd-MM-yyyy, as in
+    # the successful LIVE Purchase XML. Validate BEFORE any durable ledger claim.
+    $nativeBusyDate = ''
+    try {
+        $parsedBusyDate = [datetime]::ParseExact(
+            ([string]$structure.voucherDate).Trim(), 'yyyy-MM-dd',
+            [System.Globalization.CultureInfo]::InvariantCulture)
+        $nativeBusyDate = $parsedBusyDate.ToString(
+            'dd-MM-yyyy', [System.Globalization.CultureInfo]::InvariantCulture)
+        if ((ConvertTo-OfflineSyncNumberingDate -Value $nativeBusyDate) -cne
+            ([string]$structure.voucherDate).Trim()) {
+            throw 'Date roundtrip mismatch'
+        }
+    } catch {
+        return (& $deny 'E8D_NATIVE_PURCHASE_DATE_INVALID' 'Original LOCAL voucher date cannot be represented safely for native BUSY XML. No posting.' 422)
+    }
+    $payload = Copy-OfflineSyncObject -Object $effectiveData.payload
+    # Never drop even one named Bill Sundry. Validate every native master and
+    # sign after the authenticated current-fiscal SQL connection is acquired.
+    $rawSundries = @((Get-OfflineSyncPropertyValue -Object $payload -Names @('billSundries') -DefaultValue @()) | Where-Object { $null -ne $_ })
+    $expectedSundries = @()
+    if (@((Get-OfflineSyncPropertyValue -Object $payload -Names @('linkedOrder') -DefaultValue $null) | Where-Object { $null -ne $_ }).Count -gt 0 -or
+        @((Get-OfflineSyncPropertyValue -Object $payload -Names @('linkedChallans') -DefaultValue @()) | Where-Object { $null -ne $_ }).Count -gt 0 -or
+        ([string](Get-OfflineSyncPropertyValue -Object $payload -Names @('inputType') -DefaultValue '')).Trim() -notin @('', '1')) {
+        return (& $deny 'E5_LINKED_DOCUMENT_NOT_SUPPORTED' 'Only direct Purchases without linked documents are supported by this pilot.')
+    }
+    if (@((Get-OfflineSyncPropertyValue -Object $payload -Names @('settlements') -DefaultValue @()) | Where-Object { $null -ne $_ }).Count -gt 0) {
+        return (& $deny 'E5_SETTLEMENTS_UNSUPPORTED' 'Purchase settlement rows are not supported by this simple pilot.')
+    }
+    $expectedLines = @((Get-OfflineSyncPropertyValue -Object $payload -Names @('items') -DefaultValue @()) | Where-Object { $null -ne $_ })
+    if ($expectedLines.Count -lt 1 -or $expectedLines.Count -gt 20) {
+        return (& $deny 'E5_ITEM_COUNT_UNSUPPORTED' 'E5 supports one to twenty Purchase item lines.')
+    }
+    [decimal]$expectedTotal = 0
+    foreach ($line in $expectedLines) {
+        try {
+            $qty = [decimal]$line.qty; $amount = [decimal]$line.amount
+            if ($qty -le 0 -or $amount -le 0 -or $amount -gt 999999999) { throw 'invalid quantity or amount' }
+            $expectedTotal += $amount
+        } catch {
+            return (& $deny 'E5_BAD_ITEM_AMOUNT' 'All item quantities and amounts must be positive native values.')
+        }
+    }
+    if ($expectedTotal -le 0) {
+        return (& $deny 'E5_EMPTY_TOTAL' 'The Purchase total must be positive.')
+    }
+    $refs = @((Get-OfflineSyncPropertyValue -Object $payload -Names @('refEntries') -DefaultValue @()) | Where-Object { $null -ne $_ })
+    if ($refs.Count -gt 1) {
+        return (& $deny 'E5_SPLIT_REFERENCES_UNSUPPORTED' 'Only one full-amount New Reference is supported.')
+    }
+    # E7: preserve the LOCAL reference amount. Its value must be compared to
+    # authenticated native-master-driven NET, not gross items. We can check
+    # the reference type here; the amount is checked after the master lookup.
+    if ($refs.Count -eq 1) {
+        try {
+            if ([int]$refs[0].refType -ne 1) { throw 'not a New Reference' }
+        } catch {
+            return (& $deny 'E7_REFERENCE_TYPE_UNSUPPORTED' 'Only a single New Reference is supported by this test pilot.')
+        }
+    }
+
+    # Read-only real native masters, current company permissions, and series.
+    $readiness = Test-OfflinePurchaseNativeReadinessE2 -Data $effectiveData `
+        -AuthResult $AuthResult -InstanceId $InstanceId -CompanyCode $CompanyCode
+    if (-not $readiness.success -or -not $readiness.nativeMastersVerified -or
+        -not $readiness.permissionsVerified -or -not $readiness.numberingVerified) {
+        return (& $deny 'E5_NATIVE_READINESS_FAILED' (@($readiness.errors) -join '; '))
+    }
+    if (-not (Get-Command Get-VoucherApprovalConfig -CommandType Function -ErrorAction SilentlyContinue)) {
+        return (& $deny 'E5_APPROVAL_CHECK_UNAVAILABLE' 'Current Purchase approval configuration cannot be verified.')
+    }
+    $approval = Get-VoucherApprovalConfig -VchType 2 -InstanceId $InstanceId -CompanyCode $CompanyCode
+    if ($null -eq $approval -or -not $approval.success) {
+        return (& $deny 'E5_APPROVAL_READ_FAILED' 'Purchase approval configuration was not available.')
+    }
+    $approvalMode = -1
+    try { $approvalMode = [int]$approval.data.approval_mode_value } catch {}
+    if ($approvalMode -notin @(0,1,2,3)) {
+        return (& $deny 'E5_APPROVAL_MODE_UNKNOWN' 'Native Purchase approval mode is unknown; no posting.' 409)
+    }
+    if ($approvalMode -in @(2,3)) {
+        return (& $deny 'E5_WEB_APPROVAL_REQUIRED' 'Purchase must use the Web Approval workflow. Offline native posting is disabled.' 409)
+    }
+
+    $connection = $null
+    $ledgerClaimed = $false
+    $token = [guid]::NewGuid().ToString('N')
+    $postingNo = ''
+    $isSql = $false
+    $purchaseMutex = $null
+    $purchaseMutexHeld = $false
+    $sqlAppLockHeld = $false
+    $sqlAppLockResource = ''
+    try {
+        # Server-resolved ACTIVE fiscal company, for both SQL and local BDS.
+        $ctx = Get-BusyCloudFastConfigDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if ($null -eq $ctx -or $null -eq $ctx.connection -or
+            [int]$ctx.dbType -notin @(0,1) -or -not ([string]$ctx.database).Trim()) {
+            return (& $deny 'PURCHASE_FISCAL_CONTEXT_UNAVAILABLE' 'Authenticated company current fiscal database cannot be resolved.' 409)
+        }
+        $connection = $ctx.connection
+        $isSql = ([int]$ctx.dbType -eq 1)
+        # A shared remote BDS path has no guaranteed cross-host mutex.
+        # Fail closed rather than exposing duplicate-posting risk.
+        if (-not $isSql -and ([string]$ctx.database).StartsWith('\\')) {
+            return (& $deny 'PURCHASE_REMOTE_BDS_REQUIRES_DISTRIBUTED_LOCK' 'Remote shared Access/BDS Purchase auto posting needs distributed locking.' 409)
+        }
+        # Serialize all Purchase numbers in one CURRENT company + series.
+        # Unlike a per-localId lock, this prevents two different LOCAL records
+        # racing to post the same MANUAL number or to claim AUTO next number.
+        $lockKey = ([string]$ctx.database).ToUpperInvariant()+'|PURCHASE|'+([string]$structure.series).ToUpperInvariant()
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $keyBytes = [System.Text.Encoding]::UTF8.GetBytes($lockKey)
+            $keyHash = -join ($sha.ComputeHash($keyBytes) | ForEach-Object { $_.ToString('x2') })
+        } finally { $sha.Dispose() }
+        $purchaseMutex = [System.Threading.Mutex]::new($false, ('Global\BusyWeb_Purchase_' + $keyHash.Substring(0,32)))
+        try { $purchaseMutexHeld = $purchaseMutex.WaitOne(0) }
+        catch [System.Threading.AbandonedMutexException] { $purchaseMutexHeld = $true }
+        if (-not $purchaseMutexHeld) {
+            return (& $deny 'PURCHASE_SERIES_SYNC_IN_PROGRESS' 'Another Purchase is currently posting to this company/series; no COM attempted.' 409)
+        }
+        if ($isSql) {
+            # SQL session app lock additionally protects multiple Main API hosts
+            # sharing a SQL fiscal database (a Windows mutex alone cannot).
+            $sqlAppLockResource = 'BusyWeb_OfflinePurchase_' + $keyHash.Substring(0,48)
+            # Use ADO directly here: the generic helper interprets every
+            # local T-SQL @variable as an externally supplied parameter.
+            $appCmd = $connection.CreateCommand()
+            try {
+                $appCmd.CommandText = @'
+DECLARE @Result int;
+EXEC @Result = sys.sp_getapplock @Resource=@Resource, @LockMode='Exclusive', @LockOwner='Session', @LockTimeout=0;
+SELECT @Result;
+'@
+                $appParam = $appCmd.Parameters.Add('@Resource',[System.Data.SqlDbType]::NVarChar,255)
+                $appParam.Value = $sqlAppLockResource
+                $appLockCode = [int]$appCmd.ExecuteScalar()
+            } finally { $appCmd.Dispose() }
+            if ($appLockCode -lt 0) {
+                return (& $deny 'PURCHASE_SQL_APPLOCK_BUSY' 'Purchase series is locked by another process; no COM attempted.' 409)
+            }
+            $sqlAppLockHeld = $true
+        }
+        # E9: current-company master identity/active-state validation only.
+        # NO code/name/configuration allowlist and NO hardcoded percentage-base
+        # or sign mode. Existing LIVE Purchase writer controls native behavior.
+        try {
+            $expectedSundries = @(Resolve-E9PurchaseSelectedSundries -Connection $connection -IsSqlServer $isSql `
+                -Payload $payload -Gross $expectedTotal)
+        } catch {
+            return (& $deny 'E9_NATIVE_SUNDRY_IDENTITY_INVALID' $_.Exception.Message)
+        }
+        # Net amount is the immutable LOCAL form's New Reference amount,
+        # not an I1-based guess. Actual BUSY net must match after COM.
+        # Never invent a total for masters with independent accounting ledgers.
+        [decimal]$expectedNet=$expectedTotal
+        if ($refs.Count -eq 1) {
+            try { $expectedNet=[decimal]$refs[0].amount } catch { $expectedNet=0 }
+        } elseif ($expectedSundries.Count -gt 0) {
+            return (& $deny 'E9_NET_SOURCE_REQUIRED' `
+                'Purchase with Bill Sundries needs an original LOCAL New Reference amount for generic reconciliation.')
+        }
+        $expectedNet=[decimal]::Round($expectedNet,2,[System.MidpointRounding]::AwayFromZero)
+        if ($expectedNet -le 0 -or $expectedNet -gt 999999999) {
+            return (& $deny 'E9_INVALID_LOCAL_NET' 'Original LOCAL net amount is invalid.')
+        }
+        # E5 previews never create or update the SQL sync ledger.
+        # A real posting must claim its immutable identity before COM.
+        $number = Get-EffectiveNumberingConfig -VchType 2 `
+            -SeriesName ([string]$structure.series) -VoucherDate ([string]$structure.voucherDate) `
+            -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if ($null -eq $number -or -not $number.success) {
+            return (& $deny 'E5_NUMBERING_FAILED' 'Current Purchase number cannot be resolved.')
+        }
+        $numData = Get-OfflineSyncPropertyValue -Object $number -Names @('data') -DefaultValue $number
+        $auto = ConvertTo-OfflineSyncBool (Get-OfflineSyncPropertyValue -Object $numData -Names @('is_auto','isAuto') -DefaultValue $false)
+        # E8M: both native AUTO and MANUAL numbering are allowed for the same
+        # new-LOCAL-Purchase automatic queue. Manual numbers must be the exact
+        # immutable number entered at original LOCAL save, not a generated,
+        # substituted, or subsequently edited posting destination.
+        $validatedE8ManualNo = ''
+        if ($isE8Auto -and -not $auto) {
+            $manualCheck = Test-E8OriginalManualPurchaseNumber -Data $Data
+            if (-not $manualCheck.success) {
+                return (& $deny ([string]$manualCheck.errorCode) ([string]$manualCheck.error) 422)
+            }
+            $validatedE8ManualNo = [string]$manualCheck.vchNo
+        }
+        if ($auto) {
+            $postingNo = ([string](Get-OfflineSyncPropertyValue -Object $numData -Names @('next_vch_no','nextVchNo') -DefaultValue '')).Trim()
+        } else {
+            # An offline provisional number is NOT a valid native number for a
+            # different series. Operator must explicitly select a destination no.
+            $explicitNativeNo = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('e6NativeVoucherNo') -DefaultValue '')).Trim()
+            if ($nativeSeriesChoice -and -not $explicitNativeNo) {
+                return (& $deny 'E6_MANUAL_NATIVE_NUMBER_REQUIRED' 'Native series uses manual numbering. Select a new native Purchase number explicitly.')
+            }
+            $postingNo = if ($validatedE8ManualNo) { $validatedE8ManualNo } elseif ($explicitNativeNo) { $explicitNativeNo } else { ([string]$Data.requestedVchNo).Trim() }
+            if (-not $postingNo) { $postingNo = ([string]$payload.vchNo).Trim() }
+        }
+        if (-not $postingNo -or $postingNo.Length -gt 50) {
+            return (& $deny 'E5_VOUCHER_NUMBER_MISSING' 'No valid native Purchase number is available.')
+        }
+        $occupied = Find-OfflinePostedVoucher -Connection $connection -IsSqlServer $isSql `
+            -VchType 2 -VchNo $postingNo -SeriesName ([string]$structure.series)
+        if ($null -ne $occupied) {
+            return (& $deny 'E5_NATIVE_NUMBER_OCCUPIED' 'Purchase number already exists. Refusing a duplicate.' 409)
+        }
+        if ($previewOnly) {
+            return @{ success=$true; httpStatus=200; previewOnly=$true; localId=$localId;
+                nativePostingAuthorized=$false; nativeSaveAttempted=$false;
+                vchType=2; proposedVchNo=$postingNo; series=([string]$structure.series);
+                expectedItemCount=$expectedLines.Count; expectedAmount=[double]$expectedNet;
+                expectedGross=[double]$expectedTotal; expectedNet=[double]$expectedNet;
+                expectedSundryCount=$expectedSundries.Count; originalLocalSeries=$sourceSeries;
+                message='E9 native-master-driven TEST preview passed. No COM, ledger, or voucher write.' }
+        }
+        # Hash the chosen posting destination AND immutable underlying payload.
+        # Original source snapshot remains preserved in RequestPayload.
+        $requestHash = Get-OfflineSyncRequestHash -Data $effectiveData
+        Ensure-OfflineSyncLedger -Connection $connection -IsSqlServer $isSql
+        $existing = Get-OfflineSyncLedgerRecord -Connection $connection -IsSqlServer $isSql `
+            -LocalId $localId -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if ($null -ne $existing) {
+            if ([string]$existing.RequestHash -cne $requestHash) {
+                return (& $deny 'IDEMPOTENCY_PAYLOAD_MISMATCH' 'localId already exists with a different payload.' 409)
+            }
+            # One-shot only: no re-creation after any prior ledger entry.
+            return @{ success=$false; reviewRequired=$true; retryable=$false; canRetry=$false;
+                httpStatus=409; errorCode='E5_LEDGER_ALREADY_EXISTS'; localId=$localId;
+                error=('E5 will never post the same localId twice. Ledger state: ' + [string]$existing.Status) }
+        }
+        $oldDraftNo = ([string]$payload.vchNo).Trim()
+        $payload | Add-Member -MemberType NoteProperty -Name 'vchNo' -Value $postingNo -Force
+        $payload | Add-Member -MemberType NoteProperty -Name 'vchSeries' -Value ([string]$structure.series) -Force
+        $payload | Add-Member -MemberType NoteProperty -Name 'date' -Value $nativeBusyDate -Force
+        $payload | Add-Member -MemberType NoteProperty -Name 'vchType' -Value 2 -Force
+        $payload | Add-Member -MemberType NoteProperty -Name 'bridgeUserName' -Value $userName -Force
+        # The native fixture requires one full-value supplier New Reference.
+        # Never silently convert an Against or split reference.
+        $refDate = $nativeBusyDate
+        if ($refs.Count -eq 0) {
+            $payload | Add-Member -MemberType NoteProperty -Name 'refEntries' -Value @(@{
+                srNo=1; refType=1; refNo=$postingNo; amount=[double]$expectedNet; dueDate=$refDate
+            }) -Force
+        } else {
+            $r = @($payload.refEntries)[0]
+            $r | Add-Member -MemberType NoteProperty -Name 'refNo' -Value $postingNo -Force
+        }
+
+        # Durable unique-key idempotency claim: no native COM call if this fails.
+        try {
+            $rows = Add-OfflineSyncLedgerRecord -Connection $connection -IsSqlServer $isSql `
+                -Data $Data -InstanceId $InstanceId -CompanyCode $CompanyCode `
+                -UserName $userName -RequestHash $requestHash -ProcessingToken $token
+            if ([int]$rows -ne 1) { throw 'E5 ledger insertion did not affect exactly one row' }
+        } catch {
+            return (& $deny 'E5_LEDGER_CLAIM_FAILED' 'A concurrent/local prior claim exists. No COM call made.' 409)
+        }
+        $ledgerClaimed = $true
+        $phaseRows = Set-OfflineSyncLedgerPhase -Connection $connection -IsSqlServer $isSql `
+            -Data $Data -InstanceId $InstanceId -CompanyCode $CompanyCode `
+            -ProcessingToken $token -Phase 'POSTING_TO_BUSY' -PostingVchNo $postingNo
+        if ([int]$phaseRows -ne 1) { throw 'E5 lost durable ledger ownership before COM call' }
+
+        # Exactly one native call. -OfflineSyncSale is an existing internal
+        # flag that sets Create-Voucher maxAttempts=1 also for vchType=2.
+        $save = Create-Voucher -Data $payload -InstanceId $InstanceId `
+            -CompanyCode $CompanyCode -OfflineSyncSale $true
+        if ($null -eq $save -or -not $save.success) {
+            throw ('E5_NATIVE_CREATE_OUTCOME_UNCONFIRMED: ' + [string]$save.error)
+        }
+        if ([bool]$save.data.approvalRequired) {
+            throw 'E5 native result still requires approval; cannot mark SYNCED.'
+        }
+        $nativeNo = ([string]$save.data.vchNo).Trim()
+        $nativeCode = 0
+        try { $nativeCode = [int]$save.data.vchCode } catch {}
+        if (-not $nativeNo -or $nativeCode -le 0 -or $nativeNo -cne $postingNo) {
+            throw 'E5 native voucher number/code changed or missing; inspect BUSY manually.'
+        }
+        # Same generic Tran1/Tran2/Tran3 readback for SQL or Access/BDS and
+        # with or without Bill Sundries: no SQL-only fixture dependency.
+        $snapshot = Get-E9PurchaseNativeSnapshot -Connection $connection -IsSqlServer $isSql `
+            -VchCode $nativeCode -ExpectedSundries $expectedSundries `
+            -ExpectedGross $expectedTotal -ExpectedNet $expectedNet
+        if ($null -eq $snapshot -or -not $snapshot.success -or
+            [math]::Abs([decimal]$snapshot.headerAmount - $expectedNet) -gt [decimal]0.02 -or
+            [math]::Abs([decimal]$snapshot.itemTotal - $expectedTotal) -gt [decimal]0.02 -or
+            [int]$snapshot.itemRows -ne $expectedLines.Count) {
+            throw ('E5 native accounting verification failed: ' + (@($snapshot.errors) -join '; '))
+        }
+
+        # Compare the ACTUAL posted voucher to the immutable local supplier,
+        # series, Purchase Type, item identity, order, quantity and line amount.
+        # E3B by itself checks only native internal balance, not draft parity.
+        $p = @{ Code=$nativeCode }
+        $identity = @(Get-C192NativeReadRows -Connection $connection -IsSqlServer $isSql -Sql @'
+SELECT H.VchCode,H.VchType,H.VchNo,H.[Date],H.VchAmtBaseCur,
+    Supplier.[Name] AS SupplierName,Series.[Name] AS SeriesName,
+    PType.[Name] AS PurchaseTypeName
+FROM Tran1 H
+LEFT JOIN Master1 Supplier ON Supplier.Code=H.MasterCode1 AND Supplier.MasterType=2
+LEFT JOIN Master1 Series ON Series.Code=H.VchSeriesCode AND Series.MasterType=21
+LEFT JOIN Master1 PType ON PType.Code=H.CM1 AND PType.MasterType=14
+WHERE H.VchType=2 AND H.VchCode=@Code
+'@ -Parameters $p)
+        if ($identity.Count -ne 1 -or
+            ([string]$identity[0].SupplierName).Trim() -cne ([string]$payload.party).Trim() -or
+            (Normalize-OfflineSyncSeriesName -Value ([string]$identity[0].SeriesName).Trim() -VchType 2) -ine
+                (Normalize-OfflineSyncSeriesName -Value ([string]$structure.series).Trim() -VchType 2) -or
+            ([string]$identity[0].PurchaseTypeName).Trim() -cne ([string]$payload.purchaseType).Trim() -or
+            ([string]$identity[0].VchNo).Trim() -cne $postingNo -or
+            (Get-OfflineSyncDateKey -Value $identity[0].Date) -cne ([string]$structure.voucherDate) -or
+            [math]::Abs([decimal]$identity[0].VchAmtBaseCur - $expectedNet) -gt [decimal]0.02) {
+            throw 'E5 native header identity differs from immutable LOCAL Purchase.'
+        }
+        $nativeItems = @(Get-C192NativeReadRows -Connection $connection -IsSqlServer $isSql -Sql @'
+SELECT I.SrNo,I.Value1,I.D5,Item.[Name] AS ItemName
+FROM Tran2 I
+LEFT JOIN Master1 Item ON Item.Code=I.MasterCode1 AND Item.MasterType=6
+WHERE I.VchType=2 AND I.VchCode=@Code AND I.RecType=2
+ORDER BY I.SrNo
+'@ -Parameters $p)
+        if ($nativeItems.Count -ne $expectedLines.Count) {
+            throw 'E5 native Purchase item count differs from the LOCAL draft.'
+        }
+        for ($i=0; $i -lt $nativeItems.Count; $i++) {
+            if ([int]$nativeItems[$i].SrNo -ne ($i+1) -or
+                ([string]$nativeItems[$i].ItemName).Trim() -cne ([string]$expectedLines[$i].itemName).Trim() -or
+                [math]::Abs([decimal]$nativeItems[$i].Value1 - [decimal]$expectedLines[$i].qty) -gt [decimal]0.001 -or
+                [math]::Abs([decimal]$nativeItems[$i].D5 - [decimal]$expectedLines[$i].amount) -gt [decimal]0.02) {
+                throw ('E5 native item mismatch at line ' + ($i+1))
+            }
+        }
+        $syncedRows = Set-OfflineSyncLedgerSynced -Connection $connection -IsSqlServer $isSql `
+            -Data $Data -InstanceId $InstanceId -CompanyCode $CompanyCode `
+            -ProcessingToken $token -ExpectedStatus 'PROCESSING' `
+            -FinalVchNo $nativeNo -FinalVchCode $nativeCode
+        if ([int]$syncedRows -ne 1) {
+            throw 'E7 durable ledger finalization did not affect exactly one row; manual review required.'
+        }
+        return @{ success=$true; created=$true; httpStatus=200; localId=$localId;
+            reconciliationStatus='SYNCED'; finalVchNo=$nativeNo; finalVchCode=$nativeCode;
+            alreadyProcessed=$false; message='Native Purchase posted once; verified native balanced accounts, header, all selected sundries, reference and LOCAL payload.' }
+    }
+    catch {
+        if (-not $ledgerClaimed) {
+            # No native posting attempt or durable claim occurred.
+            return (& $deny 'PURCHASE_PRE_COM_FAILED' $_.Exception.Message 409)
+        }
+        $reason = 'E5_CREATE_OR_RECONCILIATION_UNCERTAIN: ' + $_.Exception.Message
+        if ($ledgerClaimed -and $null -ne $connection) {
+            try {
+                [void](Set-OfflineSyncLedgerReviewRequired -Connection $connection -IsSqlServer $isSql `
+                    -Data $Data -InstanceId $InstanceId -CompanyCode $CompanyCode `
+                    -ProcessingToken $token -ErrorMessage $reason)
+            } catch {}
+        }
+        return @{ success=$false; reviewRequired=$true; conflict=$true; retryable=$false;
+            canRetry=$false; httpStatus=409; localId=$localId;
+            errorCode='E5_MANUAL_RECONCILIATION_REQUIRED'; error=$reason }
+    }
+    finally {
+        if ($sqlAppLockHeld -and $null -ne $connection) {
+            try {
+                $releaseCmd = $connection.CreateCommand()
+                try {
+                    $releaseCmd.CommandText = "EXEC sys.sp_releaseapplock @Resource=@Resource, @LockOwner='Session';"
+                    $releaseParam = $releaseCmd.Parameters.Add('@Resource',[System.Data.SqlDbType]::NVarChar,255)
+                    $releaseParam.Value = $sqlAppLockResource
+                    [void]$releaseCmd.ExecuteNonQuery()
+                } finally { $releaseCmd.Dispose() }
+            } catch {} # Session close also releases the SQL application lock.
+        }
+        if ($null -ne $connection) {
+            try { $connection.Close() } catch {}
+            try { $connection.Dispose() } catch {}
+        }
+        if ($purchaseMutexHeld -and $null -ne $purchaseMutex) {
+            try { $purchaseMutex.ReleaseMutex() } catch {}
+        }
+        if ($null -ne $purchaseMutex) { try { $purchaseMutex.Dispose() } catch {} }
+    }
+}
+
+
+# -----------------------------------------------------------------------------
+# E7 TEST ONLY: master-driven net-aware Purchase evidence for Comp0005.
+# Distinguishes native Purchase gross item/account entries from net header
+# and bill-by-bill reference. Evidence: native VchCode 14301 and 14302 on
+# 2026-12-09. Amounts/percentages are validated against current fiscal masters.
+# This is a limited TEST pilot; does not authorize general/automatic Purchase.
+# -----------------------------------------------------------------------------
 # E9: Purchase Bill Sundries are not approved or rejected by name, code,
 # hardcoded configuration profiles, I1/I2 mode lists, or narration markers.
 # Resolve ALL selected rows to current, active BUSY21 fiscal Master1 entries.
@@ -5671,29 +6590,4 @@ FROM Tran3 WHERE VchType=2 AND VchCode=@Code
         itemTotal=$itemTotal;itemRows=$items.Count;errors=@($errors.ToArray());
         accountBalance=$balance;accountRows=$accounts.Count;
         sundryRows=$sundries.Count;referenceRows=$refs.Count}
-}
-
-
-# E8M: pure, read-only validation of the original manual voucher number.
-# This function performs NO database, ledger, network, or COM actions.
-# For auto-numbered series it is not called; the live native next number wins.
-function Test-E8OriginalManualPurchaseNumber {
-    param([Parameter(Mandatory=$true)]$Data)
-    $original = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('requestedVchNo') -DefaultValue '')).Trim()
-    $payload = Get-OfflineSyncPropertyValue -Object $Data -Names @('payload') -DefaultValue $null
-    $captured = ([string](Get-OfflineSyncPropertyValue -Object $payload -Names @('vchNo') -DefaultValue '')).Trim()
-    if (-not $original -or -not $captured) {
-        return @{ success=$false; errorCode='E8_MANUAL_NUMBER_REQUIRED';
-            error='For a native manual-number Purchase series, enter a voucher number when first saving LOCAL.' }
-    }
-    if ($original.Length -gt 50 -or $original -match '[\x00-\x1f]' -or
-        $captured.Length -gt 50 -or $captured -match '[\x00-\x1f]') {
-        return @{ success=$false; errorCode='E8_MANUAL_NUMBER_INVALID';
-            error='Original manual Purchase voucher number has invalid characters or length.' }
-    }
-    if ($original -cne $captured) {
-        return @{ success=$false; errorCode='E8_MANUAL_NUMBER_CHANGED';
-            error='Original manual Purchase number differs from the immutable LOCAL voucher snapshot.' }
-    }
-    return @{ success=$true; vchNo=$original }
 }
