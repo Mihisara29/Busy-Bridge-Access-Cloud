@@ -1590,6 +1590,38 @@ function Test-ApprovedVoucherModifyAccess {
 }
 
 
+# C39: scoped in-memory authorization, set only inside the authenticated
+# Receipt Modify conversion request and always cleared in finally.
+$script:BCPdcC39AutoReceiptCode = 0
+$script:BCPdcC39AutoSaleCode = 0
+
+function Test-BCPdcC39ReceiptModifyAccess {
+ param($AuthResult,[bool]$RequireAuth,[string]$InstanceId,[string]$CompanyCode,
+       [string]$ReceiptNo,[string]$Series,[string]$VoucherDate)
+ if(-not $RequireAuth -or $null -eq $AuthResult -or $null -eq $AuthResult.user -or
+    [string]::IsNullOrWhiteSpace([string]$AuthResult.user.name)) {
+   return @{success=$true;allowed=$false;status='C39_LOGIN_REQUIRED';httpStatus=403}
+ }
+ $user=([string]$AuthResult.user.name).Trim()
+ $admin=Test-IsPermissionAdminUser -User $AuthResult.user
+ $edit=Test-VoucherModifyPermissionForUser -UserName $user -VchType 14 `
+    -IsAdmin:$admin -InstanceId $InstanceId -CompanyCode $CompanyCode
+ if(-not $edit.success){return @{success=$false;allowed=$false;status='C39_RECEIPT_PERMISSION_LOOKUP_FAILED';httpStatus=503}}
+ if(-not $edit.allowed){return @{success=$true;allowed=$false;status='C39_RECEIPT_MODIFY_PERMISSION_REQUIRED';httpStatus=403}}
+ $lock=Get-WebApprovalVoucherEditLock -VchType 14 -VchNo $ReceiptNo `
+    -UserName $user -InstanceId $InstanceId -CompanyCode $CompanyCode
+ if(-not $lock.success){return @{success=$false;allowed=$false;status='C39_EDIT_LOCK_LOOKUP_FAILED';httpStatus=503}}
+ if($lock.locked){return @{success=$true;allowed=$false;status='C39_EXISTING_WEB_APPROVAL_EDIT_LOCK';httpStatus=409}}
+ # Match the existing normal Receipt Modify rule for approved vouchers.
+ # This introduces NO conversion-specific approval or user role.
+ $identity=[pscustomobject]@{vchType=14;vchNo=$ReceiptNo;date=$VoucherDate;vchSeries=$Series}
+ $approved=Test-ApprovedVoucherModifyAccess -AuthResult $AuthResult -Data $identity `
+    -InstanceId $InstanceId -CompanyCode $CompanyCode -RequireAuth $true
+ if(-not $approved.success){return @{success=$false;allowed=$false;status='C39_APPROVED_EDIT_CHECK_FAILED';httpStatus=503}}
+ if(-not $approved.allowed){return @{success=$true;allowed=$false;status='C39_EXISTING_APPROVED_VOUCHER_EDIT_RESTRICTION';httpStatus=403}}
+ return @{success=$true;allowed=$true;actor=$user}
+}
+
 function Start-BUSYServer {
     param(
         [int]$Port = 8081
@@ -1631,7 +1663,7 @@ function Start-BUSYServer {
         $response.Headers.Add("Content-Type",                 "application/json")
         $response.Headers.Add("Access-Control-Allow-Origin",  "*")
         $response.Headers.Add("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-        $response.Headers.Add("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Bridge-Secret, X-Instance-ID, X-Company-Code, Idempotency-Key")
+        $response.Headers.Add("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Bridge-Secret, X-Instance-ID, X-Company-Code, Idempotency-Key, X-BC-PDC-Request-Key, X-BC-PDC-Create-Confirmation")
 
         if ($request.HttpMethod -eq "OPTIONS") {
             $response.StatusCode = 200
@@ -2051,12 +2083,113 @@ function Start-BUSYServer {
                 } elseif ($jobResponse.httpStatus -eq 202) { $jobResponse.data }
                 else { @{success=$false;error=$jobResponse.error} }
             # BUSYWEB_DASHBOARD_PERMISSIONS_V1_END
+            } elseif ($path -eq "/busy/sales-commission/config" -and $method -eq "GET") {
+                if (-not $requireAuth -or -not (Test-IsPermissionAdminUser -User $authResult.user)) {
+                    $result = @{ success=$false; error='Super User permission is required.' }; $response.StatusCode=403
+                } else {
+                    $result = Get-BCCommissionConfiguration -InstanceId $instanceId -CompanyCode $companyCode
+                    if(-not $result.success){$response.StatusCode=400}
+                }
+            # BUSYCLOUD_PARTIAL_COMMISSION_V1_3: explicit, admin-only fiscal schema upgrade.
+            } elseif ($path -eq "/busy/sales-commission/settlement-schema" -and $method -in @("GET","POST")) {
+                if (-not $requireAuth -or -not (Test-IsPermissionAdminUser -User $authResult.user)) {
+                    $result=@{success=$false;error='Super User permission is required.'};$response.StatusCode=403
+                } else {
+                    if($method -eq 'GET'){
+                        $result=Get-BCCommissionSettlementSchemaStatus -InstanceId $instanceId -CompanyCode $companyCode
+                    }else{
+                        $result=Initialize-BCCommissionSettlementSchema -InstanceId $instanceId -CompanyCode $companyCode
+                    }
+                    if(-not $result.success){$response.StatusCode=400}
+                }
+            } elseif ($path -eq "/busy/sales-commission/initialize" -and $method -eq "POST") {
+                if (-not $requireAuth -or -not (Test-IsPermissionAdminUser -User $authResult.user)) {
+                    $result=@{success=$false;error='Super User permission is required.'};$response.StatusCode=403
+                } else {
+                    $result=Initialize-BCCommissionTables -InstanceId $instanceId -CompanyCode $companyCode
+                    if(-not $result.success){$response.StatusCode=400}
+                }
+            } elseif ($path -eq "/busy/sales-commission/config" -and $method -eq "POST") {
+                if (-not $requireAuth -or -not (Test-IsPermissionAdminUser -User $authResult.user)) {
+                    $result=@{success=$false;error='Super User permission is required.'};$response.StatusCode=403
+                } else {
+                    $data=Read-RequestBody $request | ConvertFrom-Json
+                    $result=Save-BCCommissionConfiguration -Data $data -Actor ([string]$authResult.user.name) -InstanceId $instanceId -CompanyCode $companyCode
+                    if(-not $result.success){$response.StatusCode=400}
+                }
+            } elseif ($path -eq "/busy/sales-commission/preview" -and $method -eq "POST") {
+                if (-not $requireAuth -or -not (Test-IsPermissionAdminUser -User $authResult.user)) {
+                    $result=@{success=$false;error='Super User permission is required.'};$response.StatusCode=403
+                } else {
+                    $data=Read-RequestBody $request | ConvertFrom-Json
+                    $result=Get-BCCommissionPreview -Data $data -InstanceId $instanceId -CompanyCode $companyCode
+                    if(-not $result.success){$response.StatusCode=400}
+                }
+            } elseif ($path -eq "/busy/sales-commission/entries" -and $method -eq "GET") {
+                if (-not $requireAuth -or -not (Test-IsPermissionAdminUser -User $authResult.user)) {
+                    $result=@{success=$false;error='Super User permission is required.'};$response.StatusCode=403
+                } else {
+                    $result=Get-BCCommissionEntries -InstanceId $instanceId -CompanyCode $companyCode
+                    if(-not $result.success){$response.StatusCode=400}
+                }
+            } elseif ($path -eq "/busy/sales-commission/admin-ledger" -and $method -eq "GET") {
+                if (-not $requireAuth -or -not (Test-IsPermissionAdminUser -User $authResult.user)) {
+                    $result=@{success=$false;error='Super User permission is required.'};$response.StatusCode=403
+                } else {
+                    $result=Get-BCCommissionAdminLedger -InstanceId $instanceId -CompanyCode $companyCode
+                    if(-not $result.success){$response.StatusCode=400}
+                }
+            } elseif ($path -eq "/busy/sales-commission/admin-history" -and $method -eq "GET") {
+                if (-not $requireAuth -or -not (Test-IsPermissionAdminUser -User $authResult.user)) {
+                    $result=@{success=$false;error='Super User permission is required.'};$response.StatusCode=403
+                } else {
+                    $saleCode=0
+                    [void][int]::TryParse((Get-QueryStringValue $request.QueryString 'saleVchCode' ''),[ref]$saleCode)
+                    $entryId=Get-QueryStringValue $request.QueryString 'entryId' ''
+                    $result=Get-BCCommissionAdminHistory -SaleVchCode $saleCode -EntryId $entryId -InstanceId $instanceId -CompanyCode $companyCode
+                    if(-not $result.success){$response.StatusCode=400}
+                }
+            } elseif ($path -eq "/busy/sales-commission/admin-action" -and $method -eq "POST") {
+                if (-not $requireAuth -or -not (Test-IsPermissionAdminUser -User $authResult.user)) {
+                    $result=@{success=$false;error='Super User permission is required.'};$response.StatusCode=403
+                } else {
+                    $data=Read-RequestBody $request | ConvertFrom-Json
+                    $result=Invoke-BCCommissionAdminAction -Data $data -Actor ([string]$authResult.user.name) -InstanceId $instanceId -CompanyCode $companyCode
+                    if(-not $result.success){$response.StatusCode=409}
+                }
+            } elseif ($path -eq "/busy/sales-commission/reconcile" -and $method -eq "POST") {
+                if (-not $requireAuth -or -not (Test-IsPermissionAdminUser -User $authResult.user)) {
+                    $result=@{success=$false;error='Super User permission is required.'};$response.StatusCode=403
+                } else {
+                    $data=Read-RequestBody $request | ConvertFrom-Json
+                    $vchCode=0;[void][int]::TryParse([string]$data.saleVchCode,[ref]$vchCode)
+                    $result=Sync-BCCommissionSale -SaleVchCode $vchCode -InstanceId $instanceId -CompanyCode $companyCode -Actor ([string]$authResult.user.name)
+                    if(-not $result.success){$response.StatusCode=400}
+                }
             } elseif ($path -eq "/busy/company" -and $method -eq "GET") {
                 $result = Get-CompanyDetails -InstanceId $instanceId -CompanyCode $companyCode
 
             # --- VOUCHER MANAGEMENT ---
             } elseif ($path -eq "/busy/voucher" -and $method -eq "POST") {
                 $bodyObj = Read-RequestBody $request | ConvertFrom-Json
+                # C27 safety: generic create must never quietly turn an intended PDC into Regular.
+                if ([string]$bodyObj.vchType -eq '14') {
+                    # When the test CHQ pilot is active, prevent the preview-only UI
+                    # from silently saving its intended PDC as an ordinary Regular.
+                    $pilotChq = ($instanceId -ieq 'instance_2' -and $companyCode -ieq 'Comp0005' -and
+                        [string]$bodyObj.vchSeries -ieq 'CHQ' -and
+                        [string]$env:BUSYCLOUD_PDC_PILOT_NATIVE_WRITES -ceq 'I_ENABLE_PDC_PILOT_NATIVE_SAVES')
+                    $pdcIntent = (($pilotChq -and ([string]$bodyObj.plannedType).Trim() -ine 'REGULAR') -or
+                                  -not [string]::IsNullOrWhiteSpace([string]$bodyObj.pdcDate) -or
+                                  ([string]$bodyObj.plannedType).Trim() -ieq 'PDC' -or
+                                  ([string]$bodyObj.receiptType).Trim() -ieq 'PDC' -or
+                                  [string]$bodyObj.isPdc -ieq 'true')
+                    if ($pdcIntent) {
+                        Send-Response $response @{success=$false;errorCode='C27_PDC_SEPARATE_ROUTE_REQUIRED';
+                            error='PDC intent cannot be saved by ordinary Receipt create. Use the authorized pilot route.'} 409
+                        continue
+                    }
+                }
 
                 $salesmanCheck = Apply-SalesmanAssignmentToVoucherData `
                     -AuthResult $authResult `
@@ -2269,7 +2402,68 @@ function Start-BUSYServer {
                         -Data $bodyObj `
                         -InstanceId $instanceId `
                         -CompanyCode $companyCode
+                    # BUSYCLOUD_C24_TRUSTED_CREATE_SHADOW_V1
+                    # True native CREATE only: never observe a pending Web Approval
+                    # request, a voucher modification, or a desktop-only conversion.
+                    # Any shadow failure is review-only; never make a saved BUSY
+                    # Receipt look like a failed, retryable accounting operation.
+                    if ([int]$bodyObj.vchType -eq 14 -and $result.success -eq $true -and
+                        $instanceId -ieq 'instance_2' -and $companyCode -ieq 'Comp0005') {
+                        try {
+                            $shadowCode=[int]$result.data.vchCode
+                            $shadowNumber=([string]$result.data.vchNo).Trim()
+                            if ($shadowCode -le 0 -or -not $shadowNumber) {
+                                Write-Warning '[BC-C24 SHADOW] Native Receipt saved but exact identity was unavailable; manual lifecycle review required.'
+                            } else {
+                                $shadowResult=Invoke-BCShadowObserveCreatedReceiptC24 `
+                                    -ReceiptVchCode $shadowCode -ExpectedReceiptNo $shadowNumber `
+                                    -InstanceId $instanceId -CompanyCode $companyCode
+                                if (-not $shadowResult.success) {
+                                    Write-Warning ('[BC-C24 SHADOW] Receipt ' + $shadowCode + ': ' + $shadowResult.status + '; ' + $shadowResult.error)
+                                } else {
+                                    Write-Host ('[BC-C24 SHADOW] Receipt {0}: {1}; no commission.' -f $shadowCode,$shadowResult.status)
+                                }
+                            }
+                        } catch {
+                            Write-Warning ('[BC-C24 SHADOW] BUSY Receipt already saved; shadow observation failed: ' + $_.Exception.Message)
+                        }
+                    }
+
+                    # Only after BUSY reports success; commission failure must never
+                    # change the voucher response or trigger duplicate posting.
+                    if ([int]$bodyObj.vchType -eq 9 -and $result.success -eq $true -and [int]$result.data.vchCode -gt 0) {
+                        try {
+                            $commissionResult=Sync-BCCommissionSale -SaleVchCode ([int]$result.data.vchCode) -InstanceId $instanceId -CompanyCode $companyCode -Actor 'voucher-save'
+                            if(-not $commissionResult.success){Write-Warning ('Commission reconcile warning: '+$commissionResult.error)}
+                        } catch { Write-Warning ('Commission reconcile exception after BUSY save: '+$_.Exception.Message) }
+                    }
                 }
+
+                    # BUSYCLOUD_COMMISSION_RECEIPT_EVENT_V1_2
+                    # BUSY has already created the Receipt. Only commission-owned
+                    # tables are affected; do not turn a successful financial
+                    # transaction into a retryable failure.
+                    if ([int]$bodyObj.vchType -eq 14 -and $result.success -eq $true) {
+                        $completedCode = 0
+                        try { $completedCode = [int]$result.data.vchCode } catch {}
+                        if ($completedCode -gt 0) {
+                            try {
+                                $commissionEvent = Invoke-BCCommissionAfterVoucherSaved `
+                                    -VchCode $completedCode -InstanceId $instanceId `
+                                    -CompanyCode $companyCode -Actor 'receipt-save'
+                                if (-not $commissionEvent.success) {
+                                    Write-Warning ('[BC-COMMISSION EVENT] Receipt ' + $completedCode + ': ' + ($commissionEvent.error -join '; '))
+                                } else {
+                                    Write-Host ('[BC-COMMISSION EVENT] Receipt {0}: {1}; linked={2}; earned={3}; pending={4}' -f $completedCode,$commissionEvent.status,$commissionEvent.linkedSales,$commissionEvent.earned,$commissionEvent.notYet)
+                                    foreach ($detail in @($commissionEvent.details)) { Write-Host ('[BC-COMMISSION EVENT] ' + $detail) }
+                                }
+                            } catch {
+                                Write-Warning ('[BC-COMMISSION EVENT] Receipt processing failed AFTER BUSY save: ' + $_.Exception.Message)
+                            }
+                        } else {
+                            Write-Warning '[BC-COMMISSION EVENT] Receipt saved but VchCode was unavailable; commission event not executed.'
+                        }
+                    }
 
                 # Persist one generic transaction-location row only after the
                 # underlying operation succeeded. Tracking persistence is
@@ -2294,6 +2488,54 @@ function Start-BUSYServer {
 
                     if (-not $trackingSave.success) {
                         Write-Host "  [SALES-TRACKING WARNING] Voucher succeeded but transaction location could not be stored: $($trackingSave.error)" -ForegroundColor DarkYellow
+                    }
+                }
+
+            # E19F2: explicit authenticated LOCAL Sale -> existing LIVE Web Approval
+            # handoff. This does NOT call Create-Voucher or /offline-vouchers/sync.
+            } elseif ($path -eq '/busy/offline-vouchers/web-approval' -and $method -eq 'POST') {
+                if (-not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user) {
+                    $result=@{success=$false;errorCode='AUTH_REQUIRED';error='Login required.'}
+                    $response.StatusCode=401
+                }
+                else {
+                    $bodyObj=$null
+                    try {$bodyObj=(Read-RequestBody $request) | ConvertFrom-Json} catch {}
+                    if ($null -eq $bodyObj) {
+                        $result=@{success=$false;errorCode='INVALID_JSON';error='Valid local Sale submission payload required.'}
+                        $response.StatusCode=400
+                    }
+                    else {
+                        $bodyKey=([string]$bodyObj.localId).Trim()
+                        $headerKey=([string]$request.Headers['Idempotency-Key']).Trim()
+                        if ($headerKey -and $headerKey -cne $bodyKey) {
+                            $result=@{success=$false;errorCode='IDEMPOTENCY_KEY_MISMATCH';error='Idempotency-Key must equal localId.'}
+                            $response.StatusCode=400
+                        }
+                        else {
+                            $result=Invoke-OfflineSaleWebApprovalHandoffE19F2 -Data $bodyObj `
+                                -AuthResult $authResult -InstanceId ([string]$instanceId) -CompanyCode ([string]$companyCode)
+                            if (-not $result.success) {
+                                $response.StatusCode=if ($result.httpStatus) {[int]$result.httpStatus} else {409}
+                            }
+                        }
+                    }
+                }
+
+            # E19F2: read-only server-side queue reconciliation for a permanent
+            # localId, scoped to the authenticated BUSY user and company.
+            } elseif ($path -eq '/busy/offline-vouchers/web-approval-status' -and $method -eq 'GET') {
+                if (-not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user) {
+                    $result=@{success=$false;errorCode='AUTH_REQUIRED';error='Login required.'}
+                    $response.StatusCode=401
+                }
+                else {
+                    $id=Get-QueryStringValue $request.QueryString 'localId' ''
+                    $result=Get-OfflineWebApprovalStateE19F2 -LocalId ([string]$id) `
+                        -UserName ([string]$authResult.user.name) `
+                        -InstanceId ([string]$instanceId) -CompanyCode ([string]$companyCode)
+                    if (-not $result.success) {
+                        $response.StatusCode=if ($result.httpStatus) {[int]$result.httpStatus} else {409}
                     }
                 }
 
@@ -2584,6 +2826,31 @@ function Start-BUSYServer {
             } elseif ($path -eq "/busy/voucher/modify" -and $method -eq "POST") {
                 $bodyObj = Read-RequestBody $request | ConvertFrom-Json
 
+                # C32 fail-closed native PDC Modify guard. Never feed a live PDC
+                # through the generic Modify-Voucher serializer. Pilot scope only.
+                if ($instanceId -ieq 'instance_2' -and $companyCode -ieq 'Comp0005' -and
+                    [int]$bodyObj.vchType -eq 14) {
+                    $id=Get-VoucherApprovalStateByIdentity -VchType 14 `
+                        -VchNo ([string]$bodyObj.vchNo) -VchDate ([string]$bodyObj.date) `
+                        -VchSeries ([string]$bodyObj.vchSeries) -InstanceId $instanceId -CompanyCode $companyCode
+                    if (-not $id.success -or -not $id.found -or [int]$id.vchCode -le 0) {
+                        Send-Response $response @{success=$false;errorCode='C32_RECEIPT_IDENTITY_UNVERIFIED';error='Receipt identity could not be verified. Modify refused.'} 409
+                        continue
+                    }
+                    $statusModule=Join-Path $PSScriptRoot 'vouchers\15-pdc-status-readonly.ps1'
+                    if (-not (Test-Path -LiteralPath $statusModule -PathType Leaf)) {
+                        Send-Response $response @{success=$false;errorCode='C32_STATUS_MODULE_MISSING';error='PDC status module missing. Modify refused.'} 503
+                        continue
+                    }
+                    . $statusModule
+                    $native=Get-BCPdcReceiptStatusReadOnly -VchCode ([int]$id.vchCode) `
+                        -InstanceId $instanceId -CompanyCode $companyCode -IncludeXml $false
+                    if (-not $native.success -or $native.data.status -ne 'Regular') {
+                        Send-Response $response @{success=$false;errorCode='C32_PDC_GENERIC_MODIFY_BLOCKED';error='Native Receipt is PDC or status is unverified. Use the dedicated verified PDC workflow.'} 409
+                        continue
+                    }
+                }
+
                 # Web Approval workflow state overrides ordinary Modify permission.
                 # SALESMAN: locked after APPROVED or SYNCED.
                 # SALES_MANAGER: locked after SYNCED.
@@ -2771,10 +3038,63 @@ function Start-BUSYServer {
                 }
 
                 $result = Modify-Voucher -Data $bodyObj -InstanceId $instanceId -CompanyCode $companyCode
+                # BUSYCLOUD_PARTIAL_COMMISSION_V1_3 Sale modify cap / Sales Ref check.
+                if ([int]$bodyObj.vchType -eq 9 -and $result.success -eq $true) {
+                    try {
+                        $saleIdentity=Get-VoucherApprovalStateByIdentity -VchType 9 -VchNo ([string]$bodyObj.vchNo) -VchDate ([string]$bodyObj.date) -VchSeries ([string]$bodyObj.vchSeries) -InstanceId $instanceId -CompanyCode $companyCode
+                        if($saleIdentity.success -and $saleIdentity.found -and [int]$saleIdentity.vchCode -gt 0){
+                            $cr=Sync-BCCommissionSale -SaleVchCode ([int]$saleIdentity.vchCode) -InstanceId $instanceId -CompanyCode $companyCode -Actor 'sale-modify'
+                            if(-not $cr.success){Write-Warning ('[BC-COMMISSION] Sale modify: '+$cr.error)}
+                        }
+                    }catch{Write-Warning ('[BC-COMMISSION] Sale modify commission check: '+$_.Exception.Message)}
+                }
+
+                # BUSYCLOUD_COMMISSION_RECEIPT_MODIFY_EVENT_V1_2
+                # Modify-Voucher does not return VchCode. Resolve the exact BUSY
+                # voucher by identity AFTER a successful modify, then process it.
+                if ([int]$bodyObj.vchType -eq 14 -and $result.success -eq $true) {
+                    try {
+                        $receiptIdentity = Get-VoucherApprovalStateByIdentity `
+                            -VchType 14 -VchNo ([string]$bodyObj.vchNo) `
+                            -VchDate ([string]$bodyObj.date) `
+                            -VchSeries ([string]$bodyObj.vchSeries) `
+                            -InstanceId $instanceId -CompanyCode $companyCode
+                        if ($receiptIdentity.success -and $receiptIdentity.found -and [int]$receiptIdentity.vchCode -gt 0) {
+                            $commissionEvent = Invoke-BCCommissionAfterVoucherSaved `
+                                -VchCode ([int]$receiptIdentity.vchCode) `
+                                -InstanceId $instanceId -CompanyCode $companyCode -Actor 'receipt-modify'
+                            if (-not $commissionEvent.success) {
+                                Write-Warning ('[BC-COMMISSION EVENT] Receipt modify: ' + ($commissionEvent.error -join '; '))
+                            } else {
+                                Write-Host ('[BC-COMMISSION EVENT] Receipt modify {0}: {1}; earned={2}' -f $receiptIdentity.vchCode,$commissionEvent.status,$commissionEvent.earned)
+                                foreach ($detail in @($commissionEvent.details)) { Write-Host ('[BC-COMMISSION EVENT] ' + $detail) }
+                            }
+                        } else {
+                            Write-Warning '[BC-COMMISSION EVENT] Modified Receipt identity could not be verified; commission event skipped.'
+                        }
+                    } catch {
+                        Write-Warning ('[BC-COMMISSION EVENT] Receipt modify post-save processing failed: ' + $_.Exception.Message)
+                    }
+                }
 
             } elseif ($path -eq "/busy/voucher" -and $method -eq "DELETE") {
-                $body   = Read-RequestBody $request
-                $result = Delete-Voucher -Data ($body | ConvertFrom-Json) -InstanceId $instanceId -CompanyCode $companyCode
+                # BUSYCLOUD_PARTIAL_COMMISSION_V1_3 Receipt deletion hook.
+                $body = Read-RequestBody $request
+                $deleting = $body | ConvertFrom-Json
+                $deletedReceiptCode = 0
+                if([int]$deleting.vchType -eq 14) {
+                    try {
+                        $identity = Get-VoucherApprovalStateByIdentity -VchType 14 -VchNo ([string]$deleting.vchNo) -VchDate ([string]$deleting.vchDate) -VchSeries ([string]$deleting.vchSeries) -InstanceId $instanceId -CompanyCode $companyCode
+                        if($identity.success -and $identity.found){$deletedReceiptCode=[int]$identity.vchCode}
+                    }catch{Write-Warning ('[BC-COMMISSION] Receipt deletion lookup failed: '+$_.Exception.Message)}
+                }
+                $result = Delete-Voucher -Data $deleting -InstanceId $instanceId -CompanyCode $companyCode
+                if($result.success -and $deletedReceiptCode -gt 0) {
+                    try {
+                        $cr=Invoke-BCCommissionAfterVoucherSaved -VchCode $deletedReceiptCode -InstanceId $instanceId -CompanyCode $companyCode -Actor 'receipt-delete'
+                        if(-not $cr.success){Write-Warning ('[BC-COMMISSION] Receipt delete reconciliation failed: '+$cr.error)}
+                    }catch{Write-Warning ('[BC-COMMISSION] Receipt delete reconciliation exception: '+$_.Exception.Message)}
+                }
 
             } elseif ($path -eq "/busy/vouchers" -and $method -eq "GET") {
                 $vchTypeStr = $request.QueryString["vchType"]
@@ -2833,6 +3153,541 @@ function Start-BUSYServer {
                         -CompanyCode $companyCode
                 }
 
+            } elseif ($path -eq "/busy/pdc/receipt-status" -and $method -eq "GET") {
+                # BUSYCLOUD_PDC_STAGE_A_READONLY_V1: admin-only, test-company-only.
+                # Isolated route: no changes to normal voucher read/write paths.
+                if ($script:BusyBridgeServiceMode -eq 'Reports' -or -not $requireAuth -or
+                    $null -eq $authResult -or $null -eq $authResult.user -or
+                    -not (Test-IsPermissionAdminUser -User $authResult.user)) {
+                    $result = @{ success=$false; error='Authenticated BUSY Super Admin on Main API required.' }
+                    $response.StatusCode = 403
+                } elseif ($instanceId -ine 'instance_2' -or $companyCode -ine 'Comp0005') {
+                    $result = @{ success=$false; error='Stage A pilot is restricted to instance_2/Comp0005.' }
+                    $response.StatusCode = 403
+                } else {
+                    $rawCode = Get-QueryStringValue $request.QueryString 'vchCode' ''
+                    $receiptCode = 0
+                    if (-not [int]::TryParse([string]$rawCode,[ref]$receiptCode) -or $receiptCode -le 0) {
+                        $result = @{ success=$false; error='A positive integer vchCode query parameter is required.' }
+                        $response.StatusCode = 400
+                    } else {
+                        $includeXml = (Get-QueryStringValue $request.QueryString 'includeXml' 'false') -ieq 'true'
+                        $modulePath = Join-Path $PSScriptRoot 'vouchers\15-pdc-status-readonly.ps1'
+                        if (-not (Test-Path -LiteralPath $modulePath)) {
+                            $result = @{ success=$false; error='Read-only PDC status module is not installed.' }
+                            $response.StatusCode = 503
+                        } else {
+                            . $modulePath
+                            $result = Get-BCPdcReceiptStatusReadOnly `
+                                -VchCode $receiptCode -InstanceId $instanceId `
+                                -CompanyCode $companyCode -IncludeXml ([bool]$includeXml)
+                            if (-not $result.success) {
+                                $response.StatusCode = $(if ($result.errorCode -eq 'NOT_FOUND') { 404 } elseif ($result.errorCode -eq 'READ_FAILED') { 503 } else { 400 })
+                            }
+                        }
+                    }
+                }
+
+            } elseif ($path -eq "/busy/pdc/edit-metadata" -and $method -eq "GET") {
+                # C32 test-company-only read-only native PDC metadata lookup.
+                # Resolve exact voucher identity, then classify all posting
+                # rows and verify the native XML PDC Date. No SQL or COM save.
+                if ($script:BusyBridgeServiceMode -eq 'Reports' -or -not $requireAuth -or
+                    $null -eq $authResult -or $null -eq $authResult.user -or
+                    $instanceId -ine 'instance_2' -or $companyCode -ine 'Comp0005') {
+                    $result = @{ success=$false; readOnly=$true; error='Authenticated Receipt user on test Main API required.' }
+                    $response.StatusCode=403
+                } else {
+                    try {
+                        $number=(Get-QueryStringValue $request.QueryString 'vchNo' '').Trim()
+                        $series=(Get-QueryStringValue $request.QueryString 'vchSeries' '').Trim()
+                        $date=(Get-QueryStringValue $request.QueryString 'vchDate' '').Trim()
+                        $requestedCode=0
+                        $codeText=(Get-QueryStringValue $request.QueryString 'vchCode' '').Trim()
+                        if ($codeText -ne '' -and
+                            (-not [int]::TryParse($codeText,[ref]$requestedCode) -or $requestedCode -le 0)) {
+                            throw 'BAD_RECEIPT_CODE'
+                        }
+                        if ($series.Length -lt 1 -or $series.Length -gt 100 -or
+                            $date.Length -lt 8 -or $date.Length -gt 20 -or $number.Length -gt 100 -or
+                            ($requestedCode -eq 0 -and $number.Length -lt 1)) {
+                            throw 'BAD_RECEIPT_IDENTITY'
+                        }
+                        $verifiedByCode=$null
+                        if ($requestedCode -gt 0) {
+                            $verifiedByCode=Resolve-BCPdcC51ReceiptByCode `
+                                -VchCode $requestedCode -VchNo $number -VchSeries $series -VchDate $date `
+                                -InstanceId $instanceId -CompanyCode $companyCode
+                            if (-not $verifiedByCode.success) { throw 'C51_CODE_IDENTITY_MISMATCH' }
+                            $number=[string]$verifiedByCode.vchNo
+                        }
+                        if ($number -ne '') {
+                            # Existing normal Receipt Modify authorization and edit lock.
+                            $access=Test-BCPdcC39ReceiptModifyAccess -AuthResult $authResult `
+                                -RequireAuth ([bool]$requireAuth) -InstanceId $instanceId -CompanyCode $companyCode `
+                                -ReceiptNo $number -Series $series -VoucherDate $date
+                        } else {
+                            # Read-only metadata ONLY for genuinely numberless receipts.
+                            # Conversion/modify remains blocked in C51: the existing
+                            # Web Approval lock is NUMBER-based and cannot safely check blanks.
+                            $user=([string]$authResult.user.name).Trim()
+                            $admin=Test-IsPermissionAdminUser -User $authResult.user
+                            $permission=Test-VoucherModifyPermissionForUser -UserName $user -VchType 14 `
+                                -IsAdmin:$admin -InstanceId $instanceId -CompanyCode $companyCode
+                            $allowRead=($permission.success -and $permission.allowed -and
+                                $null -ne $verifiedByCode -and [int]$verifiedByCode.approvalStatus -eq 0)
+                            $access=@{allowed=$allowRead;status='C51_NUMBERLESS_RECEIPT_RESTRICTED';httpStatus=403}
+                        }
+                        if(-not $access.allowed){
+                            $result=@{success=$false;readOnly=$true;errorCode=[string]$access.status;error='Receipt Modify access or verified approval status is required.'}
+                            $response.StatusCode=[int]$access.httpStatus
+                            continue
+                        }
+                        $resolved=if ($null -ne $verifiedByCode) {
+                            @{success=$true;found=$true;vchCode=[int]$verifiedByCode.vchCode}
+                        } else {
+                            Get-VoucherApprovalStateByIdentity -VchType 14 `
+                                -VchNo $number -VchDate $date -VchSeries $series `
+                                -InstanceId $instanceId -CompanyCode $companyCode
+                        }
+                        if (-not $resolved.success -or -not $resolved.found -or
+                            [int]$resolved.vchCode -le 0) {
+                            $result=@{ success=$false; readOnly=$true; error='Exact Receipt identity could not be resolved.' }
+                            $response.StatusCode=409
+                        } else {
+                            $statusModule=Join-Path $PSScriptRoot 'vouchers\15-pdc-status-readonly.ps1'
+                            if (-not (Test-Path -LiteralPath $statusModule -PathType Leaf)) {
+                                throw 'PDC_STATUS_MODULE_MISSING'
+                            }
+                            . $statusModule
+                            $native=Get-BCPdcReceiptStatusReadOnly -VchCode ([int]$resolved.vchCode) `
+                                -InstanceId $instanceId -CompanyCode $companyCode -IncludeXml $true
+                            if (-not $native.success -or
+                                [string]$native.data.vchNo -cne $number -or
+                                $native.data.status -notin @('PDC','Regular') -or
+                                $native.data.xmlConsistent -ne $true) {
+                                $result=@{ success=$false; readOnly=$true; error='Native PDC classification/XML verification unavailable or inconsistent.' }
+                                $response.StatusCode=409
+                            } else {
+                                $typ=if ($native.data.status -eq 'PDC') { 'PDC' } else { 'REGULAR' }
+                                $pdcDate=if ($typ -eq 'PDC') { [string]$native.data.nativeXml.pdcDate } else { '' }
+                                if ($typ -eq 'PDC' -and -not $native.data.nativeXml.pdcDateValid) {
+                                    $result=@{ success=$false; readOnly=$true; error='Native PDC Date is invalid.' }
+                                    $response.StatusCode=409
+                                } else {
+                                    $result=@{ success=$true; readOnly=$true; data=@{
+                                        vchCode=[int]$resolved.vchCode; vchNo=$number;
+                                        voucherDate=[string]$native.data.voucherDate;
+                                        type=$typ; pdcDate=$pdcDate
+                                    } }
+                                }
+                            }
+                        }
+                    } catch {
+                        Write-Warning ('[C32 PDC EDIT-METADATA] '+$_.Exception.Message)
+                        $result=@{ success=$false; readOnly=$true; error='Unable to verify native Receipt metadata. See Main API log.' }
+                        $response.StatusCode=409
+                    }
+                }
+
+            } elseif ($path -eq "/busy/pdc/create-pilot" -and $method -eq "POST") {
+                # C29 gated test-company-only native PDC pilot. Server write flags default OFF.
+                # This branch requires explicit create confirmation and authenticated admin.
+                # The chosen configured Receipt series is verified by native preflight.
+                $confirmHeader=[string]$request.Headers['X-BC-PDC-Create-Confirmation']
+                if ($request.ContentLength64 -gt 65536) {
+                    $result=@{success=$false;errorCode='C27_BODY_TOO_LARGE'}; $response.StatusCode=413
+                } else {
+                    try {
+                        $raw=Read-RequestBody $request
+                        if ([string]::IsNullOrWhiteSpace($raw) -or $raw.Length -gt 65536) {
+                            throw 'A single PDC Receipt JSON body is required, max 64 KB.'
+                        }
+                        $bodyObj=$raw | ConvertFrom-Json -ErrorAction Stop
+                        $gate=Test-BCPdcPilotGateC27 -AuthResult $authResult `
+                            -RequireAuth ([bool]$requireAuth) -InstanceId $instanceId `
+                            -CompanyCode $companyCode -ServiceMode $script:BusyBridgeServiceMode `
+                            -ServerWriteFlag ([string]$env:BUSYCLOUD_PDC_PILOT_NATIVE_WRITES) `
+                            -OperatorConfirmation $confirmHeader -Data $bodyObj
+                        if (-not $gate.allowed) {
+                            $result=@{success=$false;saveEnabled=$false;errorCode=$gate.code;
+                                error='PDC pilot write refused by server gate.'}
+                            $response.StatusCode=403
+                        } else {
+                            # Never accept a client-supplied creator/audit identity.
+                            $bodyObj | Add-Member -MemberType NoteProperty -Name 'bridgeUserName' `
+                                -Value ([string]$authResult.user.name) -Force
+                            # Read-only builder and bank/party/numbering preflight must pass.
+                            $preflight=Test-BCPdcReceiptCreatePreflight -Data $bodyObj `
+                                -AuthResult $authResult -InstanceId $instanceId -CompanyCode $companyCode
+                            if (-not $preflight.success) {
+                                $result=@{success=$false;saveEnabled=$false;errorCode='C27_PREFLIGHT_REJECTED';
+                                    error=[string]$preflight.error}
+                                $response.StatusCode=400
+                            } else {
+                                # C29: A durable reservation must exist BEFORE native save.
+                                # The key must be a client-owned, stable UUID for this one request.
+                                $requestText=([string]$request.Headers['X-BC-PDC-Request-Key']).Trim()
+                                $requestUuid=[guid]::Empty
+                                if (-not [guid]::TryParse($requestText,[ref]$requestUuid) -or
+                                    $requestUuid -eq [guid]::Empty) {
+                                    $result=@{success=$false;doNotRetry=$true;errorCode='C29_REQUEST_UUID_REQUIRED';
+                                        error='A unique stable X-BC-PDC-Request-Key UUID is required.'}
+                                    $response.StatusCode=400
+                                } else {
+                                    $claim=Invoke-BCPdcCreateAttemptC29 -Mode Claim `
+                                        -RequestKey $requestUuid -RawJson $raw `
+                                        -ReceiptSeries ([string]$bodyObj.vchSeries) `
+                                        -ReceiptNo ([string]$preflight.data.proposedVchNo) `
+                                        -InstanceId $instanceId -CompanyCode $companyCode
+                                    if (-not $claim.success) {
+                                        $result=@{success=$false;doNotRetry=$true;errorCode=[string]$claim.code;
+                                            error='PDC creation request already reserved or unavailable. Do not retry with a new key.'}
+                                        $response.StatusCode=409
+                                    } else {
+                                        # The attempt state is committed before the COM call.
+                                        $attempt=Invoke-BCPdcCreateAttemptC29 -Mode MarkSaveAttempted `
+                                            -RequestKey $requestUuid -RawJson $raw `
+                                            -InstanceId $instanceId -CompanyCode $companyCode
+                                        if (-not $attempt.success) {
+                                            $result=@{success=$false;doNotRetry=$true;errorCode=[string]$attempt.code;
+                                                error='Durable pre-save state could not be established. No COM save initiated.'}
+                                            $response.StatusCode=409
+                                        } else {
+                                            # One and only one BUSY native save attempt; no route-level retries.
+                                            $result=Create-Voucher -Data $bodyObj -InstanceId $instanceId `
+                                                -CompanyCode $companyCode `
+                                                -ValidatedPdcDate ([string]$preflight.data.pdcDate) `
+                                                -ExpectedPdcVoucherNo ([string]$preflight.data.proposedVchNo)
+                                            $result['doNotRetry']=$true
+                                            $codeSaved=0
+                                            try { $codeSaved=[int]$result.data.vchCode } catch {}
+                                            $finalState=if ($result.success -eq $true -and $codeSaved -gt 0) {
+                                                'SAVED_VERIFIED'
+                                            } else { 'REVIEW_REQUIRED' }
+                                            $final=Invoke-BCPdcCreateAttemptC29 -Mode Resolve `
+                                                -RequestKey $requestUuid -RawJson $raw `
+                                                -FinalState $finalState -ReceiptVchCode $codeSaved `
+                                                -InstanceId $instanceId -CompanyCode $companyCode
+                                            if (-not $final.success) {
+                                                $result['ledgerReviewRequired']=$true
+                                                $result['doNotRetry']=$true
+                                                Write-Warning '[BC-C29] Ledger resolution failed; NEVER retry the saved voucher.'
+                                            }
+                                            if ($result.success -eq $true -and $codeSaved -gt 0) {
+                                                $observe=Invoke-BCShadowObserveCreatedReceiptC24 `
+                                                    -ReceiptVchCode $codeSaved `
+                                                    -ExpectedReceiptNo ([string]$result.data.vchNo) `
+                                                    -InstanceId $instanceId -CompanyCode $companyCode
+                                                if (-not $observe.success) {
+                                                    $result['shadowReviewRequired']=$true
+                                                    Write-Warning ('[BC-C29] PDC shadow registration requires review: '+[string]$observe.status)
+                                                } else {
+                                                    $result['shadowStatus']=[string]$observe.status
+                                                }
+                                            } else { $response.StatusCode=409 }
+                                        }
+                                    }
+                                }
+                                # C23.1 pauses TIME_TIER writes; this pilot does not reconcile commission.
+                            }
+                        }
+                    } catch {
+                        # Pre-save validation errors only. Create-Voucher handles any
+                        # uncertain post-save exception with created/no-retry response.
+                        $result=@{success=$false;doNotRetry=$true;errorCode='C27_PILOT_REVIEW_REQUIRED';
+                            error='PDC pilot request refused or outcome needs manual review.'}
+                        $response.StatusCode=409
+                        Write-Warning ('[BC-C27 PILOT] '+$_.Exception.Message)
+                    }
+                }
+
+            } elseif ($path -eq "/busy/pdc/convert" -and $method -eq "POST") {
+                # C39: SINGLE-ACTION Receipt Modify conversion. No new approval role.
+                # Test fiscal Comp0005 ONLY. The editor click is the realization
+                # action; C30 records the verified native conversion time, not due date.
+                # Never reuse the generic Receipt Modify serialization path.
+                if($script:BusyBridgeServiceMode -eq 'Reports' -or -not $requireAuth -or
+                   $null -eq $authResult -or $null -eq $authResult.user -or
+                   $instanceId -ine 'instance_2' -or $companyCode -ine 'Comp0005'){
+                    $result=@{success=$false;errorCode='C39_TEST_COMPANY_LOGIN_REQUIRED'}
+                    $response.StatusCode=403
+                } else {
+                    $previousNativeGate = [bool]$script:BCPdcC11NativeSaveEnabled
+                    try {
+                        if($request.ContentLength64 -gt 4096){throw 'C39_REQUEST_TOO_LARGE'}
+                        $obj=Read-RequestBody $request | ConvertFrom-Json -ErrorAction Stop
+                        $vchNo=([string]$obj.receiptNo).Trim()
+                        $series=([string]$obj.vchSeries).Trim()
+                        $date=([string]$obj.vchDate).Trim()
+                        $code=0
+                        if(-not [int]::TryParse([string]$obj.receiptVchCode,[ref]$code) -or $code -le 0 -or
+                           $vchNo.Length -lt 1 -or $vchNo.Length -gt 100 -or
+                           $series.Length -lt 1 -or $series.Length -gt 100 -or
+                           $date -cnotmatch '^\d{2}-\d{2}-\d{4}$') {throw 'C39_BAD_RECEIPT_IDENTITY'}
+                        $access=Test-BCPdcC39ReceiptModifyAccess -AuthResult $authResult `
+                          -RequireAuth ([bool]$requireAuth) -InstanceId $instanceId -CompanyCode $companyCode `
+                          -ReceiptNo $vchNo -Series $series -VoucherDate $date
+                        if(-not $access.allowed){
+                            $result=@{success=$false;errorCode=[string]$access.status}
+                            $response.StatusCode=[int]$access.httpStatus
+                        } else {
+                            $identity=Get-VoucherApprovalStateByIdentity -VchType 14 -VchNo $vchNo `
+                              -VchDate $date -VchSeries $series -InstanceId $instanceId -CompanyCode $companyCode
+                            if(-not $identity.success -or -not $identity.found -or [int]$identity.vchCode -ne $code){
+                                $result=@{success=$false;errorCode='C39_EXACT_NATIVE_IDENTITY_CHANGED';doNotRetry=$true}
+                                $response.StatusCode=409
+                            } else {
+                                $preview=Invoke-BCPdcC30ConvertAndRegister -Mode Preview `
+                                  -VchCode $code -VchNo $vchNo -InstanceId $instanceId -CompanyCode $companyCode `
+                                  -Actor ([string]$access.actor)
+                                if(-not $preview.success -or -not $preview.readOnly -or
+                                   [bool]$preview.nativeSavePerformed -or
+                                   [string]$preview.sourceSha256 -cnotmatch '^[a-f0-9]{64}$'){
+                                    $result=@{success=$false;errorCode='C39_NATIVE_CONVERSION_PREVIEW_REFUSED';
+                                      nativeStatus=[string]$preview.status;doNotRetry=$true}
+                                    $response.StatusCode=409
+                                } else {
+                                    # The same authenticated Receipt Modify request itself
+                                    # is the authorization. C11's native gate remains OFF
+                                    # for every other route and is restored even on failure.
+                                    $oldSaveGate=[bool]$script:BCPdcC11NativeSaveEnabled
+                                    try {
+                                        $script:BCPdcC11NativeSaveEnabled=$true
+                                        $converted=Invoke-BCPdcC30ConvertAndRegister -Mode Commit `
+                                          -VchCode $code -VchNo $vchNo `
+                                          -ExpectedSha256 ([string]$preview.sourceSha256) `
+                                          -ExplicitConfirmation ('CONVERT-'+$code+'-'+$vchNo) `
+                                          -InstanceId $instanceId -CompanyCode $companyCode -Actor ([string]$access.actor)
+                                    } finally {
+                                        $script:BCPdcC11NativeSaveEnabled=$oldSaveGate
+                                    }
+                                    if(-not $converted.success){
+                                        # The durable attempt ledger owns uncertain outcomes.
+                                        # NEVER call native COM again from this request.
+                                        $result=@{success=$false;errorCode='C39_NATIVE_CONVERSION_REVIEW';
+                                          status=[string]$converted.status;doNotRetry=$true;
+                                          nativeConversionSucceeded=[bool]$converted.nativeConversionSucceeded}
+                                        $response.StatusCode=409
+                                    } else {
+                                        $commissionResults=@()
+                                        $commissionStatus='NO_LINKED_SALE'
+                                        $sqlctx=$null
+                                        try {
+                                            $sqlctx=Open-BCCommissionContext -InstanceId $instanceId -CompanyCode $companyCode
+                                            if(-not $sqlctx -or [int]$sqlctx.dbType -ne 1 -or
+                                               [string]$sqlctx.database -cne 'BusyComp0005_db12026'){
+                                                throw 'C39_WRONG_FISCAL_DATABASE'
+                                            }
+                                            # Discover linked Sales ONLY from native fiscal bill references.
+                                            $linked=@(Get-BCCommissionRows -Context $sqlctx -Sql @'
+SELECT DISTINCT S.VchCode AS SaleVchCode
+FROM dbo.Tran3 R
+JOIN dbo.Tran3 S ON S.RefCode=R.RefCode AND S.MasterCode1=R.MasterCode1
+WHERE R.VchCode=@p0 AND R.VchType=14 AND R.RecType=1 AND R.Method IN (2,3)
+ AND S.VchType=9 AND S.RecType=1 AND S.Method=1
+'@ -Values @($code))
+                                            if($linked.Count -gt 0){$commissionStatus='REVIEW'}
+                                            foreach($ref in $linked){
+                                                $saleCode=[int]$ref.SaleVchCode
+                                                if($saleCode -le 0){throw 'C39_INVALID_LINKED_SALE'}
+                                                $plan=Invoke-BCPdcC30CommissionForSale -Mode Preview -SaleVchCode $saleCode `
+                                                  -ConvertedReceiptVchCode $code -InstanceId $instanceId -CompanyCode $companyCode `
+                                                  -Actor ([string]$access.actor)
+                                                if(-not $plan.success -or [string]$plan.status -cne 'C30_PLAN_READY'){
+                                                    $commissionResults+=@{saleVchCode=$saleCode;status='REVIEW';reason=[string]$plan.status}
+                                                    continue
+                                                }
+                                                if([int]$plan.newInstallmentCount -eq 0){
+                                                    $commissionResults+=@{saleVchCode=$saleCode;status='ALREADY_EARNED';newInstallments=0}
+                                                    continue
+                                                }
+                                                # Scoped server-only capability. This cannot be set
+                                                # by a user header, token field, or another API route.
+                                                try {
+                                                    $script:BCPdcC39AutoReceiptCode=$code
+                                                    $script:BCPdcC39AutoSaleCode=$saleCode
+                                                    $commit=Invoke-BCPdcC30CommissionForSale -Mode Commit -SaleVchCode $saleCode `
+                                                      -ConvertedReceiptVchCode $code -InstanceId $instanceId -CompanyCode $companyCode `
+                                                      -Actor ([string]$access.actor)
+                                                } finally {
+                                                    $script:BCPdcC39AutoReceiptCode=0
+                                                    $script:BCPdcC39AutoSaleCode=0
+                                                }
+                                                if(-not $commit.success -or [string]$commit.status -cne 'C30_SCOPED_INSTALLMENTS_COMMITTED'){
+                                                    $commissionResults+=@{saleVchCode=$saleCode;status='REVIEW';reason=[string]$commit.status}
+                                                    continue
+                                                }
+                                                $duplicate=Invoke-BCPdcC30CommissionForSale -Mode Preview -SaleVchCode $saleCode `
+                                                  -ConvertedReceiptVchCode $code -InstanceId $instanceId -CompanyCode $companyCode `
+                                                  -Actor ([string]$access.actor)
+                                                if(-not $duplicate.success -or [int]$duplicate.newInstallmentCount -ne 0){
+                                                    $commissionResults+=@{saleVchCode=$saleCode;status='REVIEW';reason='POST_COMMIT_CHECK_REQUIRED'}
+                                                } else {
+                                                    $commissionResults+=@{saleVchCode=$saleCode;status='EARNED';
+                                                      newInstallments=[int]$commit.created;amount=[decimal]$commit.commissionPreview}
+                                                }
+                                            }
+                                            if($commissionResults.Count -gt 0){
+                                                $bad=@($commissionResults|Where-Object {$_.status -eq 'REVIEW'})
+                                                if($bad.Count -eq 0){
+                                                    $earned=@($commissionResults|Where-Object {$_.status -eq 'EARNED'})
+                                                    $commissionStatus=if($earned.Count -gt 0){'EARNED'}else{'ALREADY_EARNED'}
+                                                }
+                                            }
+                                        } catch {
+                                            $commissionResults+=@{status='REVIEW';reason='COMMISSION_DISCOVERY_OR_PROCESSING_ERROR'}
+                                            $commissionStatus='REVIEW'
+                                            Write-Warning ('[C39 post-conversion commission] '+$_.Exception.GetType().Name)
+                                        } finally {
+                                            $script:BCPdcC39AutoReceiptCode=0
+                                            $script:BCPdcC39AutoSaleCode=0
+                                            if($sqlctx){Close-WebApprovalDbContext -Context $sqlctx}
+                                        }
+                                        # Native conversion has ALREADY succeeded. Reply success;
+                                        # commission review is NOT a reason to repeat conversion.
+                                        $newInstallments=0
+                                        foreach($cr in $commissionResults){
+                                            if([string]$cr.status -ceq 'EARNED'){$newInstallments += [int]$cr.newInstallments}
+                                        }
+                                        $result=@{success=$true;converted=$true;vchNo=$vchNo;receiptVchCode=$code;
+                                          effectiveSettlementDate=[string]$converted.effectiveSettlementDate;
+                                          status='C39_CONVERTED_AND_REGISTERED';doNotRetry=$true;
+                                          commission=@{status=$commissionStatus;details=@($commissionResults);
+                                            newInstallments=$newInstallments}}
+                                    }
+                                }
+                            }
+                        }
+                    } catch {
+                        $result=@{success=$false;errorCode='C39_CONVERSION_REQUEST_REVIEW';doNotRetry=$true}
+                        $response.StatusCode=409
+                        Write-Warning ('[C39 conversion] '+$_.Exception.Message)
+                    } finally {
+                        $script:BCPdcC11NativeSaveEnabled=$previousNativeGate
+                        $script:BCPdcC39AutoReceiptCode=0
+                        $script:BCPdcC39AutoSaleCode=0
+                    }
+                }
+
+            } elseif ($path -eq "/busy/pdc/convert-test" -and $method -eq "POST") {
+                # C30 test-company-only controlled conversion. No native save unless private server gate set.
+                if ($script:BusyBridgeServiceMode -eq 'Reports' -or -not $requireAuth -or
+                    $null -eq $authResult -or $null -eq $authResult.user -or
+                    -not (Test-IsPermissionAdminUser -User $authResult.user) -or
+                    $instanceId -ine 'instance_2' -or $companyCode -ine 'Comp0005') {
+                    $result=@{success=$false;errorCode='C30_ADMIN_TEST_SCOPE_REQUIRED'}
+                    $response.StatusCode=403
+                } else {
+                    try {
+                        if($request.ContentLength64 -gt 8192){throw 'CONVERSION_BODY_TOO_LARGE'}
+                        $obj=Read-RequestBody $request | ConvertFrom-Json -ErrorAction Stop
+                        $code=0
+                        if(-not [int]::TryParse([string]$obj.receiptVchCode,[ref]$code) -or $code -le 0){throw 'BAD_RECEIPT_CODE'}
+                        $number=([string]$obj.receiptNo).Trim()
+                        if($number.Length -lt 1 -or $number.Length -gt 100){throw 'BAD_RECEIPT_NUMBER'}
+                        $mode=if(([string]$obj.mode) -ceq 'Commit'){'Commit'}else{'Preview'}
+                        if($mode -eq 'Commit' -and [string]$env:BUSYCLOUD_PDC_C30_CONVERSION_WRITES -cne 'I_ENABLE_TEST_PDC_CONVERSION'){
+                            $result=@{success=$false;errorCode='C30_CONVERSION_GATE_DISABLED'};$response.StatusCode=403
+                        } else {
+                            $result=Invoke-BCPdcC30ConvertAndRegister -Mode $mode -VchCode $code -VchNo $number `
+                                -ExpectedSha256 ([string]$obj.sourceSha256) `
+                                -ExplicitConfirmation ([string]$request.Headers['X-BC-PDC-Convert-Confirmation']) `
+                                -InstanceId $instanceId -CompanyCode $companyCode -Actor ([string]$authResult.user.name)
+                            if(-not $result.success){$response.StatusCode=409}
+                        }
+                    } catch {
+                        $result=@{success=$false;errorCode='C30_CONVERSION_REQUEST_REJECTED';doNotRetry=$true}
+                        $response.StatusCode=400
+                    }
+                }
+
+            } elseif ($path -eq "/busy/pdc/finalize-registration-test" -and $method -eq "POST") {
+                # C30: replays stored native conversion evidence; no SaveVchFromXML.
+                if ($script:BusyBridgeServiceMode -eq 'Reports' -or -not $requireAuth -or
+                    $null -eq $authResult -or $null -eq $authResult.user -or
+                    -not (Test-IsPermissionAdminUser -User $authResult.user) -or
+                    $instanceId -ine 'instance_2' -or $companyCode -ine 'Comp0005' -or
+                    [string]$env:BUSYCLOUD_PDC_C30_REGISTRATION_WRITES -cne 'I_ENABLE_TEST_PDC_REGISTRATION') {
+                    $result=@{success=$false;errorCode='C30_REGISTRATION_GATE_DISABLED'};$response.StatusCode=403
+                } else {
+                    try {
+                        if($request.ContentLength64 -gt 2048){throw 'BODY_TOO_LARGE'}
+                        $obj=Read-RequestBody $request | ConvertFrom-Json -ErrorAction Stop
+                        $code=0
+                        if(-not [int]::TryParse([string]$obj.receiptVchCode,[ref]$code) -or $code -le 0){throw 'BAD_CODE'}
+                        $num=([string]$obj.receiptNo).Trim()
+                        if([string]$request.Headers['X-BC-PDC-Register-Confirmation'] -cne ('REGISTER_C30_RECEIPT_'+$code+'_'+$num)){
+                            throw 'REGISTER_CONFIRMATION_REQUIRED'
+                        }
+                        $result=Invoke-BCPdcC30FinalizeStoredConversion -VchCode $code -VchNo $num `
+                           -InstanceId $instanceId -CompanyCode $companyCode -Actor ([string]$authResult.user.name)
+                        if(-not $result.success){$response.StatusCode=409}
+                    } catch {
+                        $result=@{success=$false;errorCode='C30_REGISTER_REQUEST_REFUSED'};$response.StatusCode=400
+                    }
+                }
+
+            } elseif ($path -eq "/busy/pdc/commission-test" -and $method -eq "POST") {
+                # C30 explicit single-Sale commission, global C23.1 interlock stays active.
+                if ($script:BusyBridgeServiceMode -eq 'Reports' -or -not $requireAuth -or
+                    $null -eq $authResult -or $null -eq $authResult.user -or
+                    -not (Test-IsPermissionAdminUser -User $authResult.user) -or
+                    $instanceId -ine 'instance_2' -or $companyCode -ine 'Comp0005') {
+                    $result=@{success=$false;errorCode='C30_ADMIN_TEST_SCOPE_REQUIRED'};$response.StatusCode=403
+                } else {
+                    try {
+                        if($request.ContentLength64 -gt 8192){throw 'COMMISSION_BODY_TOO_LARGE'}
+                        $obj=Read-RequestBody $request | ConvertFrom-Json -ErrorAction Stop
+                        $sale=0;$receipt=0
+                        if(-not [int]::TryParse([string]$obj.saleVchCode,[ref]$sale) -or $sale -le 0 -or
+                           -not [int]::TryParse([string]$obj.convertedReceiptVchCode,[ref]$receipt) -or $receipt -le 0){throw 'BAD_VOUCHER_CODES'}
+                        $mode=if(([string]$obj.mode) -ceq 'Commit'){'Commit'}else{'Preview'}
+                        $result=Invoke-BCPdcC30CommissionForSale -SaleVchCode $sale `
+                            -ConvertedReceiptVchCode $receipt -Mode $mode `
+                            -Consent ([string]$request.Headers['X-BC-PDC-Commission-Confirmation']) `
+                            -InstanceId $instanceId -CompanyCode $companyCode -Actor ([string]$authResult.user.name)
+                        if(-not $result.success){$response.StatusCode=409}
+                    } catch {
+                        $result=@{success=$false;errorCode='C30_COMMISSION_REQUEST_REJECTED'};$response.StatusCode=400
+                    }
+                }
+
+            } elseif ($path -eq "/busy/pdc/create-preflight" -and $method -eq "POST") {
+                # BUSYCLOUD_PDC_STAGE_C2_PREFLIGHT_V1: READ-ONLY simulation.
+                # No native save, no Web Approval action, no commission or DB write.
+                if ($script:BusyBridgeServiceMode -eq 'Reports' -or -not $requireAuth -or
+                    $null -eq $authResult -or $null -eq $authResult.user -or
+                    -not (Test-IsPermissionAdminUser -User $authResult.user)) {
+                    $result = @{success=$false;readOnly=$true;error='Authenticated BUSY Super Admin on Main API required.'}
+                    $response.StatusCode = 403
+                } elseif ($instanceId -ine 'instance_2' -or $companyCode -ine 'Comp0005') {
+                    $result = @{success=$false;readOnly=$true;error='Only instance_2/Comp0005 is enabled for PDC preflight.'}
+                    $response.StatusCode = 403
+                } else {
+                    $transformPath=Join-Path $PSScriptRoot 'vouchers\16-pdc-create-xml-preview.ps1'
+                    $preflightPath=Join-Path $PSScriptRoot 'vouchers\17-pdc-create-preflight.ps1'
+                    if(-not (Test-Path -LiteralPath $transformPath) -or -not (Test-Path -LiteralPath $preflightPath)) {
+                        $result=@{success=$false;readOnly=$true;error='PDC Stage C2 preflight components are missing.'}
+                        $response.StatusCode=503
+                    } else {
+                        try {
+                            $bodyText=Read-RequestBody $request
+                            if([string]::IsNullOrWhiteSpace($bodyText) -or $bodyText.Length -gt 65536) {
+                                throw 'A PDC Receipt request of at most 64 KB is required.'
+                            }
+                            $bodyObj=$bodyText | ConvertFrom-Json -ErrorAction Stop
+                            . $transformPath
+                            . $preflightPath
+                            $result=Test-BCPdcReceiptCreatePreflight -Data $bodyObj -AuthResult $authResult -InstanceId $instanceId -CompanyCode $companyCode
+                            if(-not $result.success){$response.StatusCode=400}
+                        } catch {
+                            $result=@{success=$false;readOnly=$true;saveEnabled=$false;error=$_.Exception.Message}
+                            $response.StatusCode=400
+                        }
+                    }
+                }
+
             } elseif ($path -eq "/busy/account-voucher/detail" -and $method -eq "GET") {
                 $vchTypeStr = $request.QueryString["vchType"]
                 if (-not $vchTypeStr) { $vchTypeStr = $request.QueryString["params[vchType]"] }
@@ -2849,8 +3704,18 @@ function Start-BUSYServer {
                 $vchDate = Get-QueryStringValue $request.QueryString "vchDate" ""
                 if ($vchDate -eq "") { $vchDate = Get-QueryStringValue $request.QueryString "params[vchDate]" "" }
 
-                if (-not $vchTypeStr -or $vchNo -eq "" -or $vchDate -eq "") {
-                    $result = @{success=$false; error="vchType, vchNo, and vchDate required"}; $response.StatusCode=400
+                # C51: a blank visible number is valid only with a positive
+                # internal code on the isolated Receipt test company.
+                $codeString=Get-QueryStringValue $request.QueryString 'vchCode' ''
+                $requestedCode=0
+                $codeSupplied=([string]$codeString -ne '')
+                $validCode=(-not $codeSupplied -or
+                    ([int]::TryParse([string]$codeString,[ref]$requestedCode) -and $requestedCode -gt 0))
+                $codeAllowed=($requestedCode -eq 0 -or
+                    ([int]$vchTypeStr -eq 14 -and $instanceId -ieq 'instance_2' -and $companyCode -ieq 'Comp0005'))
+                if (-not $vchTypeStr -or $vchDate -eq '' -or -not $validCode -or
+                    -not $codeAllowed -or ($vchNo -eq '' -and $requestedCode -le 0)) {
+                    $result = @{success=$false; error='Exact voucher identity requires number, or a verified test Receipt VchCode.'}; $response.StatusCode=400
                 } else {
                     $result = Get-AccountVoucherDetail `
                         -VchType     ([int]$vchTypeStr) `
@@ -2858,7 +3723,7 @@ function Start-BUSYServer {
                         -VchSeries   $vchSeries `
                         -VchDate     $vchDate `
                         -InstanceId  $instanceId `
-                        -CompanyCode $companyCode
+                        -CompanyCode $companyCode -RequestedVchCode $requestedCode
                 }
 
             # --- VOUCHER WORKFLOW (ORDERS & RETURNS) ---
@@ -3130,6 +3995,29 @@ function Start-BUSYServer {
                     }
                 }
 
+            # E19F1: authenticated read-only Sale policy for automatic offline
+            # preparation and status display. NEVER accepts browser company IDs.
+            } elseif ($path -eq "/busy/offline/approval-policy" -and $method -eq "GET") {
+                if (-not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user -or
+                    [string]::IsNullOrWhiteSpace([string]$authResult.user.name)) {
+                    $result = @{success=$false;errorCode='AUTH_REQUIRED';error='Log in to read the Sale approval policy.'}
+                    $response.StatusCode = 401
+                }
+                elseif (-not (Get-Command Get-OfflineSaleApprovalPolicyE19F1 -CommandType Function -ErrorAction SilentlyContinue)) {
+                    $result = @{success=$false;errorCode='OFFLINE_APPROVAL_MODULE_UNAVAILABLE';error='Sale policy reader is not loaded.'}
+                    $response.StatusCode = 503
+                }
+                else {
+                    $policy = Get-OfflineSaleApprovalPolicyE19F1 -InstanceId ([string]$instanceId) -CompanyCode ([string]$companyCode)
+                    if (-not $policy.success) {
+                        $result = $policy
+                        $response.StatusCode = [int]$policy.httpStatus
+                    }
+                    else {
+                        $result = @{success=$true;data=$policy}
+                    }
+                }
+
             # --- BUSYCLOUD VOUCHER APPROVAL CONFIGURATION (ADMIN) ---
             } elseif ($path -eq "/busy/voucher-approval-config" -and $method -eq "GET") {
                 if (-not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user -or -not (Test-IsPermissionAdminUser -User $authResult.user)) {
@@ -3228,6 +4116,12 @@ function Start-BUSYServer {
                         -InstanceId $instanceId `
                         -CompanyCode $companyCode
                     if ($result.success -eq $false) { $response.StatusCode = if ($result.httpStatus) { [int]$result.httpStatus } else { 400 } }
+                    elseif($vchCode -gt 0) {
+                        try {
+                            $cr=Invoke-BCCommissionAfterVoucherSaved -VchCode $vchCode -InstanceId $instanceId -CompanyCode $companyCode -Actor 'busy-approval'
+                            if(-not $cr.success){Write-Warning ('Commission approval reconcile: '+$cr.error)}
+                        } catch {Write-Warning ('Commission approval reconcile exception: '+$_.Exception.Message)}
+                    }
                 }
 
             } elseif ($path -eq "/busy/voucher/unapprove" -and $method -eq "POST") {
@@ -4056,6 +4950,66 @@ function Start-BUSYServer {
                         -InstanceId $instanceId `
                         -CompanyCode $companyCode
 
+                    # E19F6 TEST-only: the successful, AUTHORIZED Web manager
+                    # approval is the trigger for exactly one native sync.
+                    # Never auto-sync PENDING, REJECTED, FAILED, REVIEW_REQUIRED,
+                    # previously approved, or non-Sale requests. The existing
+                    # Sync-WebApprovalVoucher CAS ledger remains the sole writer.
+                    if ($result.success -eq $true -and
+                        ([string]$result.data.approvalStatus) -ceq 'APPROVED' -and
+                        $instanceId -ieq 'instance_2' -and $companyCode -ieq 'Comp0005') {
+                        $pilotRecord=$null; $pilotContext=$null
+                        try {
+                            $pilotContext=Get-WebApprovalFiscalDbContext -InstanceId $instanceId -CompanyCode $companyCode
+                            if ([int]$pilotContext.dbType -eq 1) {
+                                $pilotRecord=Get-WebApprovalRecordByIdInternal -Context $pilotContext -Id ([string]$data.id)
+                            }
+                        } catch {
+                            Write-Warning ('E19F6 approval committed, but auto-sync preflight failed (no native attempt): '+$_.Exception.Message)
+                        } finally {
+                            if ($pilotContext) { Close-WebApprovalDbContext -Context $pilotContext }
+                        }
+                        if ($null -ne $pilotRecord -and [int]$pilotRecord.VoucherType -eq 9 -and
+                            ([string]$pilotRecord.ApprovalStatus).Trim().ToUpperInvariant() -ceq 'APPROVED' -and
+                            ([string]$pilotRecord.SyncStatus).Trim().ToUpperInvariant() -ceq 'READY') {
+                            try {
+                                $auto=Sync-WebApprovalVoucher -Id ([string]$data.id) `
+                                    -ManagerUserName ([string]$authResult.user.name) `
+                                    -InstanceId $instanceId -CompanyCode $companyCode `
+                                    -AllowAdministrativeOverride $false
+                                $result['automaticSync']=@{
+                                    attempted=$true
+                                    success=($auto.success -eq $true)
+                                    errorCode=([string]$auto.errorCode)
+                                    reviewRequired=([bool]$auto.reviewRequired)
+                                    message=([string]$auto.error)
+                                }
+                                if ($auto.success -eq $true) {
+                                    $result.message='Approved and automatically synchronized to BUSY.'
+                                    if ([int]$auto.data.busyVoucherCode -gt 0) {
+                                        try {
+                                            $commission=Invoke-BCCommissionAfterVoucherSaved `
+                                                -VchCode ([int]$auto.data.busyVoucherCode) `
+                                                -InstanceId $instanceId -CompanyCode $companyCode `
+                                                -Actor 'web-approval-auto-sync'
+                                            if(-not $commission.success){Write-Warning ('E19F6 commission reconcile: '+$commission.error)}
+                                        } catch { Write-Warning ('E19F6 commission reconcile exception: '+$_.Exception.Message) }
+                                    }
+                                } else {
+                                    $result.message='Manager approved. Automatic BUSY sync was not confirmed; inspect the request status. Do NOT retry if review is required.'
+                                    Write-Warning ('E19F6 automatic sync not confirmed; request '+[string]$data.id+'; code='+[string]$auto.errorCode)
+                                }
+                            } catch {
+                                # Exception may follow COM. Fail closed, no retry.
+                                $result['automaticSync']=@{attempted=$true;success=$false;reviewRequired=$true;errorCode='E19F6_OUTCOME_UNCERTAIN'}
+                                $result.message='Approved; automatic native sync outcome uncertain. Inspect BUSY and ledger; do not retry.'
+                                Write-Warning ('E19F6 automatic sync outcome uncertain: '+$_.Exception.Message)
+                            }
+                        } else {
+                            $result['automaticSync']=@{attempted=$false;success=$false;errorCode='E19F6_NOT_ELIGIBLE'}
+                        }
+                    }
+
                     if ($result.success -eq $false) {
                         $response.StatusCode = if ($result.httpStatus) {
                             [int]$result.httpStatus
@@ -4116,6 +5070,12 @@ function Start-BUSYServer {
                         -CompanyCode $companyCode `
                         -AllowAdministrativeOverride $adminSyncOverride
 
+                    if ($result.success -eq $true -and [int]$result.data.busyVoucherCode -gt 0) {
+                        try {
+                            $cr=Invoke-BCCommissionAfterVoucherSaved -VchCode ([int]$result.data.busyVoucherCode) -InstanceId $instanceId -CompanyCode $companyCode -Actor 'web-approval-sync'
+                            if(-not $cr.success){Write-Warning ('Commission Web sync reconcile: '+$cr.error)}
+                        } catch {Write-Warning ('Commission Web sync reconcile exception: '+$_.Exception.Message)}
+                    }
                     if ($result.success -eq $false) {
                         $response.StatusCode = if ($result.httpStatus) {
                             [int]$result.httpStatus
@@ -5181,6 +6141,63 @@ function Start-BUSYServer {
                     -PageSize    ([int]$pageSizeVal) `
                     -InstanceId  $instanceId `
                     -CompanyCode $companyCode
+
+            } elseif ((@('/busy/offline/sales/items', '/busy/offline/purchase/items') -contains $path) -and $method -eq "GET") {
+                # E14: Strict voucher-specific, authenticated, paginated SQL fiscal
+                # item catalog. Never use the 30-item dropdown endpoint for offline
+                # snapshot preparation; no permissions are broadened here.
+                $catalogVchType = if ($path -eq '/busy/offline/purchase/items') { 2 } else { 9 }
+                if (-not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user) {
+                    $result = @{success=$false;error='BUSY user authentication is required.'}
+                }
+                else {
+                    $catalogAccess = Get-ItemGroupAccessForAuthUser `
+                        -AuthResult $authResult -VchType $catalogVchType `
+                        -InstanceId $instanceId -CompanyCode $companyCode `
+                        -RequireAuth $true
+                    $isAdminCatalog = Test-IsPermissionAdminUser -User $authResult.user
+                    $pageText = Get-QueryStringValue $request.QueryString 'page' '1'
+                    $sizeText = Get-QueryStringValue $request.QueryString 'pageSize' '200'
+                    $catalogPage = 1; $catalogSize = 200
+                    [void][int]::TryParse([string]$pageText, [ref]$catalogPage)
+                    [void][int]::TryParse([string]$sizeText, [ref]$catalogSize)
+                    if (-not $isAdminCatalog -and @($catalogAccess.groupCodes).Count -eq 0) {
+                        $result = @{success=$true;data=@();total=0;page=1;pageSize=200;totalPages=1}
+                    }
+                    else {
+                        $result = Get-OfflineVoucherItemPage `
+                            -InstanceId $instanceId -CompanyCode $companyCode `
+                            -AllowedGroupCodes @($catalogAccess.groupCodes) `
+                            -AllowAllItems ([bool]$isAdminCatalog) `
+                            -Page $catalogPage -PageSize $catalogSize
+                    }
+                }
+
+            } elseif ($path -eq '/busy/offline/items/native-details' -and $method -eq 'GET') {
+                # E15: Native READ-ONLY master details in small batches, scoped by
+                # authenticated company and voucher-specific item permissions.
+                if (-not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user) {
+                    $result = @{success=$false;error='BUSY user authentication is required.'}
+                }
+                else {
+                    $typeText = Get-QueryStringValue $request.QueryString 'vchType' ''
+                    $codesText = Get-QueryStringValue $request.QueryString 'codes' ''
+                    if ((@('2','9') -notcontains $typeText) -or
+                        $codesText -notmatch '^\d+(,\d+){0,19}$' -or $codesText.Length -gt 220) {
+                        $result = @{success=$false;error='Invalid item batch request.'}
+                    }
+                    else {
+                        $itemCodes = @($codesText.Split(',') | ForEach-Object { [int]$_ })
+                        $catalogAccess = Get-ItemGroupAccessForAuthUser `
+                            -AuthResult $authResult -VchType ([int]$typeText) `
+                            -InstanceId $instanceId -CompanyCode $companyCode -RequireAuth $true
+                        $isAdminCatalog = Test-IsPermissionAdminUser -User $authResult.user
+                        $result = Get-OfflineVoucherNativeItemDetailsBatch `
+                            -InstanceId $instanceId -CompanyCode $companyCode `
+                            -Codes $itemCodes -AllowedGroupCodes @($catalogAccess.groupCodes) `
+                            -AllowAllItems ([bool]$isAdminCatalog)
+                    }
+                }
 
             } elseif ($path -eq "/busy/vouchers/items" -and $method -eq "GET") {
                 $searchVal = Get-QueryStringValue $request.QueryString "search" ""

@@ -1,4 +1,4 @@
-# 03-numbering.ps1
+﻿# 03-numbering.ps1
 # Extracted from vouchers.ps1. Keep functions behavior-compatible with the monolith.
 
 function Get-VoucherAutoSequence {
@@ -111,6 +111,49 @@ function Get-VoucherAutoSequence {
     } catch {
         return 0
     }
+}
+
+# C95: Safe visible-sequence extraction for the verified monthly MMM-YY
+# TAX_OTHERS series. No database or native BUSY writes occur here.
+# Existing malformed numbers may be inspected for NEXT-NUMBER calculation,
+# but they are NEVER accepted as a new voucher number for XML creation.
+function Get-C95MonthlyTaxOthersSequence {
+    param(
+        [Parameter(Mandatory=$true)][string]$VoucherNumber,
+        [Parameter(Mandatory=$true)][string]$DateText,
+        [switch]$AllowKnownLegacyMalformed
+    )
+    $v = ([string]$VoucherNumber).Trim().ToUpperInvariant()
+    $date = ([string]$DateText).Trim().ToUpperInvariant()
+    if ($date -notmatch '^[A-Z]{3}-[0-9]{2}$') {
+        throw "C95 STOP: Invalid monthly date prefix '$DateText'."
+    }
+    $escapedDate = [regex]::Escape($date)
+    $match = [regex]::Match($v, ('^' + $escapedDate + '([0-9]{4})$'))
+    if ($match.Success) {
+        $seq = [long]$match.Groups[1].Value
+        if ($seq -lt 1 -or $seq -gt 9999) {
+            throw "C95 STOP: Sequence outside 0001..9999 for '$v'."
+        }
+        return $seq
+    }
+    if ($AllowKnownLegacyMalformed) {
+        $yearText = $date.Substring($date.Length - 2)
+        $escapedYear = [regex]::Escape($yearText)
+        # Known C92 historical pattern: NOV-26[26]0002, NOV-26[26][26]0004.
+        # Only for read-only preview of numbers already stored in Tran1.
+        $legacy = [regex]::Match(
+            $v,
+            ('^' + $escapedDate + '(?:' + $escapedYear + '){1,2}([0-9]{4})$')
+        )
+        if ($legacy.Success) {
+            $seq = [long]$legacy.Groups[1].Value
+            if ($seq -ge 1 -and $seq -le 9999) {
+                return $seq
+            }
+        }
+    }
+    throw "C95 STOP: Unsupported/malformed TAX_OTHERS number '$v'; no voucher save authorized."
 }
 
 function Get-BusyAutoVchNoFromVoucherNo {
@@ -263,6 +306,30 @@ WHERE RecType = 6
             catch {
             }
         }
+    }
+
+    # C95: Comp0005 C92 evidence: RecType6 MMM-YY prefix, monthly, padding 4.
+    # For series 3647, do not let year '26' become a running number.
+    # Reject known malformed historical numbers on NEW/XML operations.
+    if (
+        $VchType -eq 9 -and
+        $seriesCode -eq 3647 -and
+        $cleanSeriesName -match '^(?:09)?TAX_OTHERS$' -and
+        $dateEnabled -eq 1 -and
+        $frequency -eq 2 -and
+        $datePosition -eq 1 -and
+        $dateFormat -eq 12
+    ) {
+        $m = [regex]::Match(
+            $cleanVchNo.ToUpperInvariant(),
+            '^([A-Z]{3}-[0-9]{2})[0-9]{4}$'
+        )
+        if (-not $m.Success) {
+            throw "C95 STOP: TAX_OTHERS has a noncanonical voucher number '$cleanVchNo'."
+        }
+        return Get-C95MonthlyTaxOthersSequence `
+            -VoucherNumber $cleanVchNo `
+            -DateText $m.Groups[1].Value
     }
 
     $working = $cleanVchNo
@@ -1383,6 +1450,33 @@ WHERE L1 = $seriesCode
                     catch {
                     }
 
+                    # C95: Only the verified Comp0005 SQL TAX_OTHERS profile.
+                    # Historical AutoVchNo values 260001/26260003 are polluted.
+                    # Compute PREVIEW from the visible four-digit suffix instead;
+                    # do not modify the existing rows or trust polluted AutoVchNo.
+                    if (
+                        $InstanceId -eq 'instance_2' -and
+                        $CompanyCode -eq 'Comp0005' -and
+                        $VchType -eq 9 -and
+                        $seriesCode -eq 3647 -and
+                        $SeriesName -match '^(?:09)?TAX_OTHERS$' -and
+                        $isAuto -and $frequency -eq 2 -and
+                        $i1 -eq 1 -and $i7 -eq 1 -and $i8 -eq 12
+                    ) {
+                        if ([string]::IsNullOrWhiteSpace($dbVchNo)) {
+                            throw 'C95 STOP: TAX_OTHERS row has no visible voucher number.'
+                        }
+                        $verifiedSeq = Get-C95MonthlyTaxOthersSequence `
+                            -VoucherNumber $dbVchNo `
+                            -DateText $dateStr `
+                            -AllowKnownLegacyMalformed
+                        if ($verifiedSeq -gt $lastVisibleSeq) {
+                            $lastVisibleSeq = $verifiedSeq
+                        }
+                        $tranRst.MoveNext()
+                        continue
+                    }
+
                     if ($dbAutoNo -gt $lastAutoSeq) {
                         $lastAutoSeq = $dbAutoNo
                     }
@@ -1626,7 +1720,9 @@ function Test-VoucherNumberExists {
         $fi,
         [int]$VchType,
         [string]$SeriesName,
-        [string]$VchNo
+        [string]$VchNo,
+        [string]$InstanceId = '',
+        [string]$CompanyCode = ''
     )
 
     if ($null -eq $fi) {
@@ -1716,7 +1812,74 @@ WHERE MasterType = 21
         }
 
         if ($seriesCode -le 0) {
-            throw "Voucher series '$cleanSeriesName' was not found."
+            # C60: SQL fiscal connection is the authoritative source for the
+            # Sale series. BUSY COM/OpenCSDB can return no Master1 match even
+            # when the exact same series was resolved by WEB numbering.
+            # This is a READ-ONLY, fail-closed fallback; it is never used for
+            # Access companies or for non-Sale voucher types.
+            if ($VchType -ne 9 -or
+                [string]::IsNullOrWhiteSpace($InstanceId) -or
+                [string]::IsNullOrWhiteSpace($CompanyCode) -or
+                -not (Get-Command Get-BusyCloudFastConfigDbContext -ErrorAction SilentlyContinue)) {
+                throw "Voucher series '$cleanSeriesName' was not found."
+            }
+
+            $fiscalContext = $null
+            try {
+                $fiscalContext = Get-BusyCloudFastConfigDbContext `
+                    -InstanceId $InstanceId -CompanyCode $CompanyCode
+                if ($null -eq $fiscalContext -or
+                    [int]$fiscalContext.dbType -ne 1 -or
+                    $null -eq $fiscalContext.connection) {
+                    throw 'C60 direct SQL fiscal-series verification is unavailable.'
+                }
+                $fiscalConnection = $fiscalContext.connection
+
+                # Resolve the same series identity used by the working
+                # Get-WebNumberingConfig direct SQL path.
+                $lookup = $fiscalConnection.CreateCommand()
+                $lookup.CommandTimeout = 10
+                $lookup.CommandText = @'
+SELECT TOP 1 [Code] FROM [Master1]
+WHERE [MasterType] = 21
+  AND ([Name] = @SeriesName OR [Name] = @PrefixedSeriesName)
+'@
+                [void]$lookup.Parameters.AddWithValue('@SeriesName', $cleanSeriesName)
+                [void]$lookup.Parameters.AddWithValue('@PrefixedSeriesName', $prefixedSeriesName)
+                $resolved = $lookup.ExecuteScalar()
+                if ($null -eq $resolved -or $resolved -eq [System.DBNull]::Value) {
+                    throw "Voucher series '$cleanSeriesName' was not found in the fiscal SQL database."
+                }
+                $fiscalSeriesCode = [int]$resolved
+                if ($fiscalSeriesCode -le 0) {
+                    throw 'C60 resolved invalid fiscal voucher series code.'
+                }
+
+                # Do not return false merely because COM could not see the
+                # series: check the actual active fiscal Tran1 first.
+                $duplicateCommand = $fiscalConnection.CreateCommand()
+                $duplicateCommand.CommandTimeout = 10
+                $duplicateCommand.CommandText = @'
+SELECT TOP 1 [VchCode] FROM [Tran1]
+WHERE [VchType] = @VchType
+  AND [VchSeriesCode] = @SeriesCode
+  AND [Cancelled] = 0 AND [VchCancelled] = 0
+  AND LTRIM(RTRIM([VchNo])) = @VchNo
+'@
+                [void]$duplicateCommand.Parameters.AddWithValue('@VchType', $VchType)
+                [void]$duplicateCommand.Parameters.AddWithValue('@SeriesCode', $fiscalSeriesCode)
+                [void]$duplicateCommand.Parameters.AddWithValue('@VchNo', $cleanVchNo)
+                $alreadyExists = $duplicateCommand.ExecuteScalar()
+                Write-Host ('  [C60 FISCAL SERIES FALLBACK] SQL Sale series verified: {0}/{1} series={2} code={3}' -f `
+                    $InstanceId, $CompanyCode, $cleanSeriesName, $fiscalSeriesCode) -ForegroundColor DarkCyan
+                return ($null -ne $alreadyExists -and $alreadyExists -ne [System.DBNull]::Value)
+            }
+            finally {
+                if ($null -ne $fiscalContext -and $null -ne $fiscalContext.connection) {
+                    try { $fiscalContext.connection.Close() } catch {}
+                    try { $fiscalContext.connection.Dispose() } catch {}
+                }
+            }
         }
 
         # BUSY can store VchNo as a fixed-width field with leading spaces.

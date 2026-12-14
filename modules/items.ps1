@@ -1,4 +1,4 @@
-# modules/items.ps1
+﻿# modules/items.ps1
 # Item & Item Group Management (Access & SQL Server Dialect Compatible)
 
 . "$PSScriptRoot\connection.ps1"
@@ -665,6 +665,25 @@ function Get-ItemsForVoucher {
     }
 
     $startedAt = [System.Diagnostics.Stopwatch]::StartNew()
+    # C70: the voucher-form item list establishes the global BUSY connection
+    # once, before users select their first item. The direct fiscal item list
+    # still works even if native COM initialization is temporarily unavailable.
+    # Subsequent item detail, Sale and Receipt operations reuse the same object.
+    if ($InstanceId -eq 'instance_2' -and $CompanyCode -eq 'Comp0005') {
+        if ($null -eq $script:ActiveConnection -or
+            $script:ActiveInstanceId -ne $InstanceId -or
+            $script:ActiveCompanyCode -ne $CompanyCode) {
+            try {
+                $sharedWarm = Connect-BUSY -InstanceId $InstanceId -CompanyCode $CompanyCode
+                if ($null -ne $sharedWarm) {
+                    Write-Host ('  [C70 SHARED COM FORM WARM] company={0}' -f $CompanyCode) -ForegroundColor DarkCyan
+                }
+            }
+            catch {
+                Write-Host ('  [C70 SHARED COM WARM WARNING] {0}' -f $_.Exception.Message) -ForegroundColor DarkYellow
+            }
+        }
+    }
     $ctx = $null
     $reader = $null
     $cmd = $null
@@ -695,7 +714,7 @@ function Get-ItemsForVoucher {
 
         $conn = $ctx.connection
         $dbType = [int]$ctx.dbType
-        $wildcard = if ($dbType -eq 1) { "%" } else { "*" }
+        $wildcard = "%"  # Both SqlClient and Jet OleDb use ANSI-92 LIKE wildcards here.
 
         $where = "Master1.MasterType = 6"
 
@@ -747,7 +766,10 @@ ORDER BY Master1.Name
 "@
 
         $cmd = $conn.CreateCommand()
-        try { $cmd.CommandTimeout = 5 } catch {}
+        # E14: SQL Server may be busy with background offline master snapshots.
+        # The former 5-second limit left the LIVE dropdown empty under load.
+        # This is READ ONLY; keep the query and permission filter unchanged.
+        try { $cmd.CommandTimeout = 20 } catch {}
         $cmd.CommandText = $itemQuery
         $reader = $cmd.ExecuteReader()
 
@@ -1084,6 +1106,204 @@ GROUP BY
 }
 
 
+# C61: Read-only main-unit item fallback when BUSY COM GetMasterXML fails.
+# It is deliberately refused for dual/alternate-unit items: the exact conversion
+# factor and price unit must be sourced from a working native BUSY master API.
+function Get-C61VoucherItemDetailFiscalFallback {
+    param([int]$Code, [string]$InstanceId = '', [string]$CompanyCode = '')
+    $ctx = $null
+    $cmd = $null
+    $reader = $null
+    try {
+        if ($Code -le 0) { throw 'Invalid item code.' }
+        $ctx = Get-BusyCloudFastConfigDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if (-not $ctx -or -not $ctx.connection) { throw 'Fiscal company database unavailable.' }
+        $conn = $ctx.connection
+        $cmd = $conn.CreateCommand()
+        try { $cmd.CommandTimeout = 8 } catch {}
+        $cmd.CommandText = @"
+SELECT Master1.Code, Master1.Name, Master1.Alias,
+       (SELECT M1.Name FROM Master1 M1 WHERE M1.Code = Master1.ParentGrp) AS GroupName,
+       (SELECT M1.Name FROM Master1 M1 WHERE M1.Code = Master1.CM1) AS UnitName,
+       Master1.CM2, Master1.D2, Master1.D3, Master1.D4
+FROM Master1
+WHERE Master1.Code = $Code AND Master1.MasterType = 6
+"@
+        $reader = $cmd.ExecuteReader()
+        if (-not $reader.Read()) { throw 'Selected item is not present in fiscal Master1.' }
+        $raw = @()
+        for ($i = 0; $i -lt 9; $i++) {
+            if ($reader.IsDBNull($i)) { $raw += $null }
+            else { $raw += $reader.GetValue($i) }
+        }
+        $reader.Close(); $reader.Dispose(); $reader = $null
+        $cmd.Dispose(); $cmd = $null
+        $name = ([string]$raw[1]).Trim()
+        $unit = ([string]$raw[4]).Trim()
+        if (-not $name -or -not $unit) { throw 'Item name or main unit was not available; cannot safely fill voucher.' }
+        $altCode = 0
+        if ($null -ne $raw[5] -and ([string]$raw[5]).Trim()) {
+            if (-not [int]::TryParse(([string]$raw[5]).Trim(), [ref]$altCode)) {
+                throw 'Item alternate-unit code was unreadable; native master details required.'
+            }
+        }
+        if ($altCode -ne 0) {
+            throw 'Selected item has alternate-unit configuration; native master detail is required. No guessing of conversion or price.'
+        }
+        $toNumber = {
+            param($value)
+            $parsed = 0.0
+            if ($null -ne $value -and ([string]$value).Trim()) {
+                if (-not [double]::TryParse(
+                    ([string]$value).Trim(),
+                    [System.Globalization.NumberStyles]::Any,
+                    [System.Globalization.CultureInfo]::InvariantCulture,
+                    [ref]$parsed)) {
+                    throw 'Invalid numeric item master value.'
+                }
+            }
+            return $parsed
+        }
+        $mcNames = @{}
+        $cmd = $conn.CreateCommand()
+        try { $cmd.CommandTimeout = 8 } catch {}
+        $cmd.CommandText = 'SELECT Code, Name FROM Master1 WHERE MasterType = 11'
+        $reader = $cmd.ExecuteReader()
+        while ($reader.Read()) {
+            if (-not $reader.IsDBNull(0)) {
+                $mcNames[([string]$reader.GetValue(0)).Trim()] = if ($reader.IsDBNull(1)) { '' } else { ([string]$reader.GetValue(1)).Trim() }
+            }
+        }
+        $reader.Close(); $reader.Dispose(); $reader = $null
+        $cmd.Dispose(); $cmd = $null
+        $byMc = @{}
+        foreach ($sql in @(
+            "SELECT MasterCode2, SUM(D1) FROM Tran4 WHERE RecType=0 AND MasterCode1=$Code GROUP BY MasterCode2",
+            "SELECT MasterCode2, SUM(Value1) FROM Tran2 WHERE RecType=2 AND MasterCode1=$Code GROUP BY MasterCode2"
+        )) {
+            $cmd = $conn.CreateCommand()
+            try { $cmd.CommandTimeout = 8 } catch {}
+            $cmd.CommandText = $sql
+            $reader = $cmd.ExecuteReader()
+            while ($reader.Read()) {
+                $mcCode = if ($reader.IsDBNull(0)) { '' } else { ([string]$reader.GetValue(0)).Trim() }
+                $mcName = if ($mcNames.ContainsKey($mcCode)) { $mcNames[$mcCode] } else { 'Default' }
+                if (-not $mcName) { $mcName = 'Default' }
+                $amount = if ($reader.IsDBNull(1)) { 0.0 } else { & $toNumber ($reader.GetValue(1)) }
+                if (-not $byMc.ContainsKey($mcName)) { $byMc[$mcName] = 0.0 }
+                $byMc[$mcName] += $amount
+            }
+            $reader.Close(); $reader.Dispose(); $reader = $null
+            $cmd.Dispose(); $cmd = $null
+        }
+        $mcStock = @()
+        $stock = 0.0
+        foreach ($mcName in $byMc.Keys) {
+            $stock += [double]$byMc[$mcName]
+            $mcStock += @{ mcName=$mcName; stock=[Math]::Round([double]$byMc[$mcName],3) }
+        }
+        Write-Host ("  [C61 ITEM DETAIL READONLY] {0}/{1} code={2} main-unit only" -f $InstanceId,$CompanyCode,$Code) -ForegroundColor Yellow
+        return @{ success=$true; data=@{
+            code=$Code; name=$name; alias=[string]$raw[2]; group=[string]$raw[3]; unit=$unit;
+            salePrice=(& $toNumber ($raw[7])); purchasePrice=(& $toNumber ($raw[8])); mrp=(& $toNumber ($raw[6]));
+            minSalePrice=0.0; salesDiscount=0.0; purchaseDiscount=0.0;
+            stock=[Math]::Round($stock,3); mcStock=@($mcStock);
+            altUnitReq=$false; altUnit=''; conversionFactor=1.0; conversionType=1;
+            salePriceDU=0.0; purchasePriceDU=0.0; source='C61_FISCAL_READONLY'; requiresNativeVerification=$true
+        }}
+    }
+    catch {
+        return @{ success=$false; error=$_.Exception.Message }
+    }
+    finally {
+        if ($reader) { try { $reader.Close(); $reader.Dispose() } catch {} }
+        if ($cmd) { try { $cmd.Dispose() } catch {} }
+        if ($ctx -and $ctx.connection) { try { $ctx.connection.Close(); $ctx.connection.Dispose() } catch {} }
+    }
+}
+
+# C70 - use connection.ps1's application-wide BUSY COM object.
+# This module MUST NOT create a separate item-only COM object.
+# Read-only native item retrieval may replace the existing shared object
+# only after a failed native read or failed fiscal-context verification.
+function Test-C70SharedBusyFiscalContext {
+    param($Fi)
+    $rst = $null
+    try {
+        if ($null -eq $Fi) { return $false }
+        $rst = $Fi.GetRecordset('SELECT DB_NAME() AS ActiveDB')
+        if ($null -eq $rst -or [bool]$rst.EOF) { return $false }
+        $dbValue = $rst.Fields.Item('ActiveDB').Value
+        if ($null -eq $dbValue -or $dbValue -eq [System.DBNull]::Value) {
+            return $false
+        }
+        return ([string]$dbValue).Trim() -ieq 'BusyComp0005_db12026'
+    }
+    catch { return $false }
+    finally {
+        if ($null -ne $rst) {
+            try { $rst.Close() } catch {}
+            try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($rst) } catch {}
+        }
+    }
+}
+
+function Reset-C70SharedBusyConnection {
+    param($ExpectedConnection)
+    # The Main API dispatches in one synchronous PowerShell runspace. Never
+    # dispose another request's or another company's connection accidentally.
+    if ($null -eq $script:ActiveConnection) { return }
+    if ($null -ne $ExpectedConnection -and
+        -not [object]::ReferenceEquals($script:ActiveConnection, $ExpectedConnection)) {
+        throw 'Shared BUSY connection changed before read-only recovery.'
+    }
+    $old = $script:ActiveConnection
+    $script:ActiveConnection = $null
+    $script:ActiveInstanceId = ''
+    $script:ActiveCompanyCode = ''
+    try { $old.CloseDB() } catch {}
+    try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($old) } catch {}
+    # Do not GC.Collect here; it would add avoidable latency for item lookups.
+}
+
+function Get-C70SharedItemMasterXml {
+    param(
+        [int]$Code,
+        [string]$InstanceId,
+        [string]$CompanyCode
+    )
+    $fi = Connect-BUSY -InstanceId $InstanceId -CompanyCode $CompanyCode
+    if ($null -eq $fi) { throw 'Application-wide BUSY COM connection is unavailable.' }
+
+    $testFiscal = ($InstanceId -eq 'instance_2' -and $CompanyCode -eq 'Comp0005')
+    $attempts = 0
+    while ($attempts -lt 2) {
+        $attempts++
+        try {
+            if ($testFiscal -and -not (Test-C70SharedBusyFiscalContext -Fi $fi)) {
+                throw 'Shared BUSY COM does not verify the expected fiscal database.'
+            }
+            # Native read only; never retry SaveVchFromXML/Create/Modify.
+            $masterXml = $fi.GetMasterXML($Code)
+            # A missing item is not evidence of a broken COM connection.
+            # Do not reconnect merely because BUSY returned no master XML.
+            if ($attempts -eq 1) {
+                Write-Host ('  [C70 GLOBAL COM REUSE] code={0} company={1}' -f $Code,$CompanyCode) -ForegroundColor DarkCyan
+            }
+            return @{ fi=$fi; xml=[string]$masterXml }
+        }
+        catch {
+            if (-not $testFiscal -or $attempts -ge 2) { throw }
+            Write-Host ('  [C70 GLOBAL COM RECOVER] code={0}; shared read failed: {1}' -f $Code,$_.Exception.Message) -ForegroundColor DarkYellow
+            Reset-C70SharedBusyConnection -ExpectedConnection $fi
+            $fi = $null
+            # Exactly one replacement, via the existing application-wide manager.
+            $fi = Connect-BUSY -InstanceId $InstanceId -CompanyCode $CompanyCode
+            if ($null -eq $fi) { throw 'Shared BUSY COM reconnection failed.' }
+        }
+    }
+}
+
 function Get-VoucherItemDetail {
     param(
         [int]$Code,
@@ -1091,19 +1311,22 @@ function Get-VoucherItemDetail {
         [string]$CompanyCode = ""
     )
 
-    $fi = Connect-BUSY `
-        -InstanceId $InstanceId `
-        -CompanyCode $CompanyCode
-
-    if (-not $fi) {
-        return @{
-            success = $false
-            error   = "BUSY connection failed"
-        }
+    # C70: use the SAME application-wide ActiveConnection as all other BUSY
+    # services. The voucher item search prewarms this shared object if needed.
+    $c70Watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $fi = $null
+    $c70XmlMs = 0
+    if ($Code -le 0) {
+        return @{ success=$false; error='Invalid item master code.' }
     }
 
+    $c68Stage = 'GetMasterXML'
     try {
-        $xmlString = $fi.GetMasterXML($Code)
+        # C70: share existing BUSY COM; reopen only if it fails to read.
+        $readResult = Get-C70SharedItemMasterXml -Code $Code -InstanceId $InstanceId -CompanyCode $CompanyCode
+        $fi = $readResult.fi
+        $xmlString = $readResult.xml
+        $c70XmlMs = $c70Watch.ElapsedMilliseconds
 
         if (-not $xmlString) {
             return @{
@@ -1112,6 +1335,7 @@ function Get-VoucherItemDetail {
             }
         }
 
+        $c68Stage = 'ParseMasterXML'
         $xml = [xml]$xmlString
 
         $altUnitRequired =
@@ -1131,12 +1355,14 @@ function Get-VoucherItemDetail {
             $conversionFactor = $rawFactor
         }
 
+        $c68Stage = 'ReadItemStock'
         $stock = 0.0
         $mcStockMap = @{}
         $mcCodeNameMap = @{}
 
         # Load material-centre names.
         try {
+            $mcRst = $null
             $mcRst = $fi.GetRecordset(
                 "SELECT Code, Name FROM Master1 WHERE MasterType = 11"
             )
@@ -1168,7 +1394,12 @@ function Get-VoucherItemDetail {
 
                 try { $mcRst.Close() } catch {}
             }
-        } catch {}
+        } catch {} finally {
+            if ($null -ne $mcRst) {
+                try { $mcRst.Close() } catch {}
+                try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($mcRst) } catch {}
+            }
+        }
 
         # Opening stock for the selected item.
         try {
@@ -1181,6 +1412,7 @@ WHERE RecType = 0
   AND MasterCode1 = $Code
 "@
 
+            $opRst = $null
             $opRst = $fi.GetRecordset($openingQuery)
 
             if ($opRst -and $opRst.RecordCount -gt 0) {
@@ -1228,7 +1460,12 @@ WHERE RecType = 0
 
                 try { $opRst.Close() } catch {}
             }
-        } catch {}
+        } catch {} finally {
+            if ($null -ne $opRst) {
+                try { $opRst.Close() } catch {}
+                try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($opRst) } catch {}
+            }
+        }
 
         # Transactions for only the selected item.
         try {
@@ -1242,6 +1479,7 @@ WHERE RecType = 2
 GROUP BY MasterCode2
 "@
 
+            $txnRst = $null
             $txnRst = $fi.GetRecordset($transactionQuery)
 
             if ($txnRst -and $txnRst.RecordCount -gt 0) {
@@ -1289,7 +1527,12 @@ GROUP BY MasterCode2
 
                 try { $txnRst.Close() } catch {}
             }
-        } catch {}
+        } catch {} finally {
+            if ($null -ne $txnRst) {
+                try { $txnRst.Close() } catch {}
+                try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($txnRst) } catch {}
+            }
+        }
 
         $mcStock = foreach ($mcName in $mcStockMap.Keys) {
             @{
@@ -1301,6 +1544,7 @@ GROUP BY MasterCode2
             }
         }
 
+        $c68Stage = 'MapItemMasterFields'
         $data = @{
             code              = $Code
             name              = [string]$xml.Item.Name
@@ -1329,22 +1573,28 @@ GROUP BY MasterCode2
             taxRateLocal      = [double]$xml.Item.TaxRateLocal
         }
 
+        Write-Host ('  [C70 ITEM READY] code={0} nativeReadMs={1} totalMs={2}' -f $Code,$c70XmlMs,$c70Watch.ElapsedMilliseconds) -ForegroundColor DarkGreen
         return @{
             success = $true
             data    = $data
         }
     }
     catch {
+        $nativeError = $_.Exception.Message
+        Write-Host ("  [C70 ITEM DETAIL ERROR] code={0} stage={1}: {2}" -f $Code,$c68Stage,$nativeError) -ForegroundColor Yellow
+        $fallback = Get-C61VoucherItemDetailFiscalFallback -Code $Code -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if ($fallback.success) { return $fallback }
         return @{
             success = $false
-            error   = $_.Exception.Message
+            error = "Native item details unavailable ($nativeError). Fiscal read-only fallback blocked: $($fallback.error)"
         }
     }
     finally {
-        Disconnect-BUSY $fi
+        # Disconnect-BUSY intentionally does not close the shared connection.
+        # Its lifecycle belongs to connection.ps1 and is used by all modules.
+        if ($null -ne $fi) { Disconnect-BUSY $fi }
     }
 }
-
 function Get-ItemDetail {
     param([int]$Code, [string]$InstanceId = "",[string]$CompanyCode = "")
     $fi = Connect-BUSY -InstanceId $InstanceId -CompanyCode $CompanyCode; if (-not $fi) { return @{ success = $false; error = "BUSY failed" } }
@@ -1542,4 +1792,240 @@ function Update-ItemGroup {
         try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($fi) | Out-Null } catch {}
         return @{success = $false; error = "Database error. Connection reset."}
     } finally { Disconnect-BUSY $fi }
+}
+
+# E14: Company-neutral SQL fiscal catalogue of AUTHORIZED item masters for
+# Sale (9) or Purchase (2). No COM, native writes or company/name allowlists.
+# The route resolves the authenticated user, company and voucher permissions.
+function Get-OfflineVoucherItemPage {
+    param(
+        [string]$InstanceId = '',
+        [string]$CompanyCode = '',
+        [int[]]$AllowedGroupCodes = @(),
+        [bool]$AllowAllItems = $false,
+        [int]$Page = 1,
+        [int]$PageSize = 200
+    )
+    if ([string]::IsNullOrWhiteSpace($InstanceId) -or [string]::IsNullOrWhiteSpace($CompanyCode)) {
+        return @{success=$false;error='Authenticated company scope required for offline item catalog.'}
+    }
+    $Page = [Math]::Max(1, $Page)
+    $PageSize = [Math]::Max(1, [Math]::Min(200, $PageSize))
+    $ctx = $null; $cmd = $null; $reader = $null
+    try {
+        $ctx = Get-BusyCloudFastConfigDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if ($null -eq $ctx -or $null -eq $ctx.connection -or [int]$ctx.dbType -ne 1) {
+            throw 'SQL fiscal catalog connection unavailable. Access/BDS catalog paging is not yet supported; no partial cache was written.'
+        }
+        $conn = $ctx.connection
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandText = 'SELECT DB_NAME()'
+        $databaseName = [string]$cmd.ExecuteScalar()
+        $cmd.Dispose(); $cmd = $null
+        if (-not [string]::Equals($databaseName, [string]$ctx.database, [StringComparison]::OrdinalIgnoreCase)) { throw 'Fiscal database does not match authenticated company context. Refusing offline catalog.' }
+        $groupFilter = ''
+        if (-not $AllowAllItems) {
+            if (@($AllowedGroupCodes).Count -eq 0) {
+                return @{success=$true;data=@();total=0;page=$Page;pageSize=$PageSize;totalPages=1}
+            }
+            $validCodes = @(
+                Resolve-VoucherAllowedItemGroupCodesDirect -Connection $conn `
+                    -AllowedGroupCodes @($AllowedGroupCodes) `
+                    -InstanceId $InstanceId -CompanyCode $CompanyCode |
+                Where-Object { [int]$_ -gt 0 } | Sort-Object -Unique
+            )
+            if ($validCodes.Count -eq 0) {
+                return @{success=$true;data=@();total=0;page=$Page;pageSize=$PageSize;totalPages=1}
+            }
+            $inList = (@($validCodes) | ForEach-Object { [string][int]$_ }) -join ','
+            $groupFilter = ' AND ParentGrp IN (' + $inList + ')'
+        }
+        $where = 'MasterType = 6' + $groupFilter
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandText = 'SELECT COUNT(*) FROM Master1 WHERE ' + $where
+        $cmd.CommandTimeout = 45
+        $total = [int]$cmd.ExecuteScalar()
+        $cmd.Dispose(); $cmd = $null
+        $offset = ($Page - 1) * $PageSize
+        if ($offset -gt 25000) { throw 'Catalog paging limit exceeded.' }
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandTimeout = 45
+        $cmd.CommandText = @"
+SELECT Code, Name, Alias FROM Master1
+WHERE $where
+ORDER BY Name, Code
+OFFSET $offset ROWS FETCH NEXT $PageSize ROWS ONLY
+"@
+        $reader = $cmd.ExecuteReader()
+        $rows = New-Object 'System.Collections.Generic.List[object]'
+        while ($reader.Read()) {
+            $code = [int]$reader.GetValue(0)
+            $name = if ($reader.IsDBNull(1)) { '' } else { [string]$reader.GetValue(1) }
+            $alias = if ($reader.IsDBNull(2)) { '' } else { [string]$reader.GetValue(2) }
+            $rows.Add(@{code=$code;name=$name;alias=$alias})
+        }
+        return @{
+            success = $true; data = @($rows.ToArray()); total = $total
+            page=$Page;pageSize=$PageSize
+            totalPages=[Math]::Max(1,[Math]::Ceiling($total/[double]$PageSize))
+        }
+    }
+    catch { return @{success=$false;error=$_.Exception.Message} }
+    finally {
+        if ($null -ne $reader) { try { $reader.Close(); $reader.Dispose() } catch {} }
+        if ($null -ne $cmd) { try { $cmd.Dispose() } catch {} }
+        if ($null -ne $ctx -and $null -ne $ctx.connection) { try { $ctx.connection.Close();$ctx.connection.Dispose() } catch {} }
+    }
+}
+
+
+# E15: Fetch small, authorized batches of NATIVE item details for offline
+# preparation. A 4,496-item company must not execute three stock queries and
+# another HTTP round-trip for EACH selected item.  Master properties still come
+# from BUSY GetMasterXML (not guessed from SQL). The shared COM manager remains
+# the sole owner of the native connection. No voucher creates or mutations.
+function Get-OfflineVoucherNativeItemDetailsBatch {
+    param(
+        [string]$InstanceId,
+        [string]$CompanyCode,
+        [int[]]$Codes,
+        [int[]]$AllowedGroupCodes = @(),
+        [bool]$AllowAllItems = $false
+    )
+    $codesUnique = @($Codes | Where-Object { [int]$_ -gt 0 } | Sort-Object -Unique)
+    if ($codesUnique.Count -lt 1 -or $codesUnique.Count -gt 20 -or $codesUnique.Count -ne @($Codes).Count) {
+        return @{ success=$false; error='Request 1 through 20 distinct positive item codes.' }
+    }
+    if ([string]::IsNullOrWhiteSpace($InstanceId) -or [string]::IsNullOrWhiteSpace($CompanyCode)) {
+        return @{ success=$false; error='Authenticated company scope required.' }
+    }
+    $ctx = $null; $cmd = $null; $reader = $null; $fi = $null
+    try {
+        $ctx = Get-BusyCloudFastConfigDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if ($null -eq $ctx -or $null -eq $ctx.connection -or [int]$ctx.dbType -ne 1) {
+            throw 'Full offline native detail batching currently supports SQL companies only.'
+        }
+        $conn = $ctx.connection
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandText = 'SELECT DB_NAME()'
+        $actualDb = [string]$cmd.ExecuteScalar()
+        $cmd.Dispose(); $cmd = $null
+        if (-not [string]::Equals($actualDb,[string]$ctx.database,[StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Native detail fiscal database does not match authenticated context.'
+        }
+        $groupFilter = ''
+        if (-not $AllowAllItems) {
+            if (@($AllowedGroupCodes).Count -eq 0) { throw 'No permitted item groups for this user.' }
+            $groups = @(Resolve-VoucherAllowedItemGroupCodesDirect -Connection $conn `
+                -AllowedGroupCodes @($AllowedGroupCodes) `
+                -InstanceId $InstanceId -CompanyCode $CompanyCode |
+                Where-Object { [int]$_ -gt 0 } | Sort-Object -Unique)
+            if ($groups.Count -eq 0) { throw 'No authorized item groups resolved.' }
+            $groupCsv = (@($groups) | ForEach-Object { [string][int]$_ }) -join ','
+            $groupFilter = ' AND ParentGrp IN ('+$groupCsv+')'
+        }
+        $codesCsv = (@($codesUnique) | ForEach-Object { [string][int]$_ }) -join ','
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandTimeout = 35
+        $cmd.CommandText = 'SELECT Code, Name FROM Master1 WHERE MasterType=6 AND Code IN ('+$codesCsv+')'+$groupFilter
+        $reader = $cmd.ExecuteReader()
+        $permittedNames = @{}
+        while ($reader.Read()) {
+            $permittedNames[[int]$reader.GetValue(0)] = if ($reader.IsDBNull(1)) { '' } else { [string]$reader.GetValue(1) }
+        }
+        $reader.Close(); $reader.Dispose(); $reader = $null
+        $cmd.Dispose(); $cmd = $null
+        if ($permittedNames.Count -ne $codesUnique.Count) {
+            throw 'At least one selected item is missing or not permitted in this company.'
+        }
+        # Build a single stock snapshot per 20-item batch instead of repeating
+        # opening/transaction/centre queries for each item. These are estimates
+        # captured while online; native COM still validates the eventual post.
+        $mcNames = @{}
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandTimeout = 35
+        $cmd.CommandText = 'SELECT Code, Name FROM Master1 WHERE MasterType=11'
+        $reader = $cmd.ExecuteReader()
+        while ($reader.Read()) {
+            $mcNames[[string]$reader.GetValue(0)] = if ($reader.IsDBNull(1)) { '' } else { [string]$reader.GetValue(1) }
+        }
+        $reader.Close(); $reader.Dispose(); $reader = $null
+        $cmd.Dispose(); $cmd = $null
+        $stocks = @{}
+        foreach ($code in $codesUnique) { $stocks[[int]$code] = @{} }
+        foreach ($query in @(
+            ('SELECT MasterCode1 AS Code, MasterCode2 AS MC, SUM(D1) AS Qty FROM Tran4 WHERE RecType=0 AND MasterCode1 IN ('+$codesCsv+') GROUP BY MasterCode1,MasterCode2'),
+            ('SELECT MasterCode1 AS Code, MasterCode2 AS MC, SUM(Value1) AS Qty FROM Tran2 WHERE RecType=2 AND MasterCode1 IN ('+$codesCsv+') GROUP BY MasterCode1,MasterCode2')
+        )) {
+            $cmd = $conn.CreateCommand()
+            $cmd.CommandTimeout = 45
+            $cmd.CommandText = $query
+            $reader = $cmd.ExecuteReader()
+            while ($reader.Read()) {
+                $code = [int]$reader.GetValue(0)
+                $mcKey = if ($reader.IsDBNull(1)) { '' } else { [string]$reader.GetValue(1) }
+                $mcName = if ($mcNames.ContainsKey($mcKey)) { [string]$mcNames[$mcKey] } else { 'Default' }
+                if ([string]::IsNullOrWhiteSpace($mcName)) { $mcName = 'Default' }
+                $quantity = if ($reader.IsDBNull(2)) { 0.0 } else { [double]$reader.GetValue(2) }
+                $byCenter = $stocks[$code]
+                if (-not $byCenter.ContainsKey($mcName)) { $byCenter[$mcName] = 0.0 }
+                $byCenter[$mcName] += $quantity
+            }
+            $reader.Close(); $reader.Dispose(); $reader = $null
+            $cmd.Dispose(); $cmd = $null
+        }
+        # Release direct SQL BEFORE native COM. Main has a single synchronous
+        # request runspace; a shared native COM connection is not created by SQL.
+        $ctx.connection.Close(); $ctx.connection.Dispose(); $ctx = $null
+        $fi = Connect-BUSY -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if ($null -eq $fi) { throw 'Native BUSY master reader unavailable.' }
+        if ([string]$script:ActiveInstanceId -ne $InstanceId -or
+            [string]$script:ActiveCompanyCode -ne $CompanyCode) {
+            throw 'Native BUSY COM company changed during detail preparation.'
+        }
+        $results = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($requestedCode in $codesUnique) {
+            $code = [int]$requestedCode
+            $xmlText = [string]$fi.GetMasterXML($code)
+            if ([string]::IsNullOrWhiteSpace($xmlText)) { throw ('Native item master '+$code+' is unavailable.') }
+            $xml = [xml]$xmlText
+            if ($null -eq $xml.Item) { throw ('Invalid native Item master XML for '+$code) }
+            $name = [string]$xml.Item.Name
+            if ([string]::IsNullOrWhiteSpace($name) -or
+                -not [string]::Equals($name,[string]$permittedNames[$code],[StringComparison]::OrdinalIgnoreCase)) {
+                throw ('Native/SQL item identity differs for '+$code+'. Rebuild later.')
+            }
+            $unit = [string]$xml.Item.MainUnit
+            if ([string]::IsNullOrWhiteSpace($unit)) { throw ('Native unit missing for '+$code) }
+            $altRequired = [string]$xml.Item.AltUnitReq -eq 'True'
+            $byCenter = $stocks[$code]
+            $mcStock = @($byCenter.Keys | ForEach-Object { @{ mcName=[string]$_; stock=[Math]::Round([double]$byCenter[$_],3) } })
+            $nativeConversionFactor = if ($altRequired) { [double]$xml.Item.ConversionFactor } else { 1.0 }
+            $nativeConversionType = if ($altRequired) { [int]$xml.Item.ConFactorType } else { 1 }
+            $totalStock = 0.0
+            foreach ($key in $byCenter.Keys) { $totalStock += [double]$byCenter[$key] }
+            $results.Add(@{
+                code=$code; name=$name; alias=[string]$xml.Item.Alias; group=[string]$xml.Item.ParentGroup
+                unit=$unit
+                salePrice=[double]$xml.Item.SalePrice; purchasePrice=[double]$xml.Item.PurchasePrice
+                mrp=[double]$xml.Item.MRP; minSalePrice=[double]$xml.Item.MinSalePrice
+                salesDiscount=[double]$xml.Item.SalesDiscount; purchaseDiscount=[double]$xml.Item.PurcDiscount
+                stock=[Math]::Round($totalStock,3); mcStock=$mcStock
+                altUnitReq=[bool]$altRequired; altUnit=[string]$xml.Item.AltUnit
+                conversionFactor=$nativeConversionFactor
+                conversionType=$nativeConversionType
+                salePriceDU=[double]$xml.Item.SalePriceDU; purchasePriceDU=[double]$xml.Item.PurchasePriceDU
+                taxCategory=[string]$xml.Item.TaxCategory; taxRateLocal=[double]$xml.Item.TaxRateLocal
+                source='E15_NATIVE_MASTER_BATCH'
+            })
+        }
+        return @{ success=$true; data=@($results.ToArray()); count=$results.Count }
+    }
+    catch { return @{ success=$false; error=$_.Exception.Message } }
+    finally {
+        if ($null -ne $reader) { try {$reader.Close();$reader.Dispose()} catch {} }
+        if ($null -ne $cmd) { try {$cmd.Dispose()} catch {} }
+        if ($null -ne $ctx -and $null -ne $ctx.connection) { try {$ctx.connection.Close();$ctx.connection.Dispose()} catch {} }
+        if ($null -ne $fi) { try { Disconnect-BUSY $fi } catch {} }
+    }
 }

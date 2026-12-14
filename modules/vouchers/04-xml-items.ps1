@@ -5,7 +5,8 @@ function Build-ItemsXml {
     param(
         $items,
         [string]$defaultMC = "Main Store",
-        [string]$salesmanName = ""
+        [string]$salesmanName = "",
+        [Nullable[decimal]]$SundryAdjustedTotal = $null
     )
 
     $culture = [System.Globalization.CultureInfo]::InvariantCulture
@@ -20,6 +21,24 @@ function Build-ItemsXml {
     }
 
     $xml = "<ItemEntries>"
+
+    # Only the Sale XML builder supplies SundryAdjustedTotal.
+    # Allocate the net total proportionally across gross item amounts,
+    # assigning the rounding remainder to the final item.
+    $sundryGross = [decimal]0
+    $sundryItemCount = 0
+    $sundryProcessed = 0
+    $sundryAllocated = [decimal]0
+    if ($null -ne $SundryAdjustedTotal) {
+        foreach ($candidate in @($items)) {
+            if ([string]::IsNullOrWhiteSpace([string]$candidate.itemName)) { continue }
+            $sundryGross += [decimal]$candidate.amount
+            $sundryItemCount++
+        }
+        if ($sundryGross -le 0 -or $sundryItemCount -eq 0) {
+            throw 'Sale Bill Sundry cannot be allocated to empty items.'
+        }
+    }
 
     foreach ($item in @($items)) {
         if (
@@ -293,6 +312,26 @@ function Build-ItemsXml {
         $priceAltUnitText = Format-XmlNumber $priceAltUnit
         $listPriceText = Format-XmlNumber $listPrice
         $netAmountText = Format-XmlNumber $netAmount "0.##"
+        $postSundryNetAmountText = $netAmountText
+        $postSundryNetPriceText = $netPriceText
+        if ($null -ne $SundryAdjustedTotal) {
+            $sundryProcessed++
+            if ($sundryProcessed -eq $sundryItemCount) {
+                $lineNet = [decimal]$SundryAdjustedTotal - $sundryAllocated
+            }
+            else {
+                $lineNet = [decimal]::Round(
+                    [decimal]$SundryAdjustedTotal * ([decimal]$netAmount / $sundryGross),
+                    2, [System.MidpointRounding]::AwayFromZero
+                )
+            }
+            if ($lineNet -lt 0) { throw 'Invalid negative per-item net amount after Bill Sundry.' }
+            $sundryAllocated += $lineNet
+            $postSundryNetAmountText = Format-XmlNumber ([double]$lineNet) "0.##"
+            if ($qtyMain -gt 0) {
+                $postSundryNetPriceText = Format-XmlNumber ([double]($lineNet / [decimal]$qtyMain)) "0.##"
+            }
+        }
 
         $discountPerUnitText = Format-XmlNumber $discountPerUnit
         $discountPercentText = Format-XmlNumber $discountPercent
@@ -362,7 +401,7 @@ function Build-ItemsXml {
 
         # Manual BUSY XML stores the final net amount in both fields.
         $xml += "<Amt>$netAmountText</Amt>"
-        $xml += "<NettAmount>$netAmountText</NettAmount>"
+        $xml += "<NettAmount>$postSundryNetAmountText</NettAmount>"
 
         # Native BUSY discount information.
         $xml += "<Discount>$discountPerUnitText</Discount>"
@@ -380,7 +419,7 @@ function Build-ItemsXml {
         $xml += "<ItemMRP>$listPriceText</ItemMRP>"
 
         # Final effective net price.
-        $xml += "<tmpNettPrice>$netPriceText</tmpNettPrice>"
+        $xml += "<tmpNettPrice>$postSundryNetPriceText</tmpNettPrice>"
 
         $xml += "<MC>$(
             [System.Security.SecurityElement]::Escape(
