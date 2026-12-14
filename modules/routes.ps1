@@ -1,5 +1,6 @@
 . "$PSScriptRoot\executive_jobs.ps1"
 . "$PSScriptRoot\dashboard.ps1"
+. "$PSScriptRoot\offline_backup_store.ps1"
 # modules/routes.ps1
 # HTTP Route Handlers — Targeted Native Auth & Audit Trail Integration
 
@@ -1844,6 +1845,39 @@ function Start-BUSYServer {
                     Write-Host "  [DENIED] $($authResult.reason)" -ForegroundColor Red
                     continue
                 }
+            }
+
+            # E19B: authenticated backup storage, never native financial posting.
+            if ($path -match '^/busy/offline-backups(?:/|$)') {
+                if ($script:BusyBridgeServiceMode -eq 'Reports' -or $Port -ne 8081 -or
+                    -not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user -or
+                    [string]::IsNullOrWhiteSpace([string]$authResult.user.name)) {
+                    Send-Response $response @{success=$false;error='Authenticated Main API required for offline backup.'} 403
+                    continue
+                }
+                $backupUser = ([string]$authResult.user.name).Trim()
+                try {
+                    if ($path -eq '/busy/offline-backups' -and $method -eq 'POST') {
+                        $upload = Read-BWBBackupRequestBody $request | ConvertFrom-Json -ErrorAction Stop
+                        $result = Save-BWBBackup -RawBackup ([string]$upload.backupJson) `
+                            -ReceivedSHA256 ([string]$upload.sha256) -InstanceId $instanceId `
+                            -CompanyCode $companyCode -UserName $backupUser
+                        Send-Response $response $result 200
+                    } elseif ($path -eq '/busy/offline-backups' -and $method -eq 'GET') {
+                        $entries = @(Get-BWBBackupIndex $instanceId $companyCode $backupUser)
+                        Send-Response $response @{success=$true;snapshots=$entries} 200
+                    } elseif ($method -eq 'GET' -and $path -cmatch '^/busy/offline-backups/([a-f0-9]{32})$') {
+                        $snapshotId = $Matches[1]
+                        $result = Read-BWBBackup $snapshotId $instanceId $companyCode $backupUser
+                        Send-Response $response $result 200
+                    } else {
+                        Send-Response $response @{success=$false;error='Invalid backup route.'} 404
+                    }
+                } catch {
+                    Write-Host ('[E19B BACKUP] Refused: ' + $_.Exception.Message) -ForegroundColor Yellow
+                    Send-Response $response @{success=$false;error='Backup read/write refused. See Main API log; no BUSY voucher was posted.'} 422
+                }
+                continue
             }
 
             # BUSYWEB_WHATSAPP_PORTLESS_V1: only Main, authenticated BUSY Super Admin.
