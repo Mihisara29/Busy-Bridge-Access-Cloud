@@ -5513,3 +5513,162 @@ FROM [Tran3] WHERE [VchType]=2 AND [VchCode]=@Code
         }
     }
 }
+
+
+# E9: Purchase Bill Sundries are not approved or rejected by name, code,
+# hardcoded configuration profiles, I1/I2 mode lists, or narration markers.
+# Resolve ALL selected rows to current, active BUSY21 fiscal Master1 entries.
+# BUSY's same live Purchase writer owns native accounting.
+function Resolve-E9PurchaseSelectedSundries {
+    param($Connection,[bool]$IsSqlServer=$true,$Payload,[decimal]$Gross)
+    $raw = @((Get-OfflineSyncPropertyValue -Object $Payload -Names @('billSundries') -DefaultValue @()) |
+        Where-Object { $null -ne $_ })
+    $result = New-Object 'System.Collections.Generic.List[object]'
+    $ordinal = 0
+    foreach ($entry in $raw) {
+        $ordinal++
+        $name = ([string](Get-OfflineSyncPropertyValue -Object $entry -Names @('name') -DefaultValue '')).Trim()
+        if (-not $name -or $name.Length -gt 256 -or $name -match '[\x00-\x1f]') {
+            throw ('E9 Bill Sundry name missing/invalid at row '+$ordinal)
+        }
+        [decimal]$amount=0; [decimal]$percent=0
+        $numStyles=[System.Globalization.NumberStyles]::Number
+        $culture=[System.Globalization.CultureInfo]::InvariantCulture
+        if (-not [decimal]::TryParse([string]$entry.amount,$numStyles,$culture,[ref]$amount) -or
+            $amount -lt 0 -or $amount -gt 999999999) {
+            throw ('E9 non-finite/invalid Bill Sundry amount at row '+$ordinal)
+        }
+        $pctText=[string](Get-OfflineSyncPropertyValue -Object $entry -Names @('percentVal') -DefaultValue 0)
+        if (-not [decimal]::TryParse($pctText,$numStyles,$culture,[ref]$percent) -or
+            $percent -lt 0) {
+            throw ('E9 invalid Bill Sundry percentage at row '+$ordinal)
+        }
+        $native = @(Get-C192NativeReadRows -Connection $Connection -IsSqlServer $IsSqlServer -Sql @'
+SELECT Code,Name,I1,I2,I3,I5,I7,B1,B2,B7,CM1,CM2,CM3,BlockedMaster,DeactiveMaster
+FROM Master1 WHERE MasterType=9 AND LTRIM(RTRIM(Name))=@Name
+'@ -Parameters @{Name=$name})
+        if ($native.Count -ne 1) {
+            throw ('E9 selected Bill Sundry master missing or ambiguous: '+$name)
+        }
+        $m=$native[0]; $code=[int]$m.Code
+        if ($code -le 0 -or ([string]$m.Name).Trim() -cne $name -or
+            [bool]$m.BlockedMaster -or [bool]$m.DeactiveMaster) {
+            throw ('E9 selected Bill Sundry is not an active current-company native master: '+$name)
+        }
+        $supplied=0
+        [void][int]::TryParse([string](Get-OfflineSyncPropertyValue -Object $entry -Names @('masterCode') -DefaultValue ''),[ref]$supplied)
+        if ($supplied -gt 0 -and $supplied -ne $code) {
+            throw ('E9 saved Bill Sundry master identity changed: '+$name)
+        }
+        # IMPORTANT: do not invent a per-sundry sign/percentage/ledger rule.
+        # Live BUSY21 receives unchanged name, amount, percentage, and order.
+        [void]$result.Add(@{srNo=$ordinal;code=$code;name=$name;amount=$amount;
+            percent=$percent;nativeMaster=$m})
+    }
+    return @($result.ToArray())
+}
+
+# E9: Generic post-COM readback. No special Bill Sundry code/name or
+# accounting-mode allowlist, and no assumption that Purchases have only two
+# ledger rows. The actual BUSY21 write must agree with the immutable draft.
+function Get-E9PurchaseNativeSnapshot {
+    param($Connection,[bool]$IsSqlServer=$true,[int]$VchCode,$ExpectedSundries,
+        [decimal]$ExpectedGross,[decimal]$ExpectedNet)
+    $errors=New-Object 'System.Collections.Generic.List[string]'
+    $p=@{Code=$VchCode}
+    $head=@(Get-C192NativeReadRows -Connection $Connection -IsSqlServer $IsSqlServer -Sql @'
+SELECT VchCode,VchType,VchNo,Date,VchSeriesCode,MasterCode1,VchAmtBaseCur
+FROM Tran1 WHERE VchType=2 AND VchCode=@Code
+'@ -Parameters $p)
+    $accounts=@(Get-C192NativeReadRows -Connection $Connection -IsSqlServer $IsSqlServer -Sql @'
+SELECT SrNo,MasterCode1,Value1 FROM Tran2
+WHERE VchType=2 AND VchCode=@Code AND RecType=1 ORDER BY SrNo
+'@ -Parameters $p)
+    $items=@(Get-C192NativeReadRows -Connection $Connection -IsSqlServer $IsSqlServer -Sql @'
+SELECT SrNo,MasterCode1,Value1,D5 FROM Tran2
+WHERE VchType=2 AND VchCode=@Code AND RecType=2 ORDER BY SrNo
+'@ -Parameters $p)
+    $sundries=@(Get-C192NativeReadRows -Connection $Connection -IsSqlServer $IsSqlServer -Sql @'
+SELECT SrNo,MasterCode1,Value1,Value2,Value3 FROM Tran2
+WHERE VchType=2 AND VchCode=@Code AND RecType=3 ORDER BY SrNo
+'@ -Parameters $p)
+    $refs=@(Get-C192NativeReadRows -Connection $Connection -IsSqlServer $IsSqlServer -Sql @'
+SELECT RecType,MasterCode1,Method,No,Value1,NewRefVchType,NewRefVchCode
+FROM Tran3 WHERE VchType=2 AND VchCode=@Code
+'@ -Parameters $p)
+    [decimal]$headerAmount=0;[decimal]$itemTotal=0;[decimal]$balance=0
+    $supplier=0
+    if ($head.Count -ne 1) { [void]$errors.Add('E9_HEADER_NOT_UNIQUE') }
+    else {
+        $supplier=[int]$head[0].MasterCode1
+        $headerAmount=[decimal]$head[0].VchAmtBaseCur
+        if ([int]$head[0].VchType -ne 2 -or $VchCode -le 0 -or
+            $supplier -le 0 -or [int]$head[0].VchSeriesCode -le 0 -or
+            [math]::Abs($headerAmount-$ExpectedNet) -gt [decimal]0.02) {
+            [void]$errors.Add('E9_HEADER_NET_OR_IDENTITY_MISMATCH')
+        }
+    }
+    # BUSY may post extra accounting ledgers for selected native Bill Sundries.
+    # Verify native balance rather than assuming fixed two-row gross accounts.
+    $supplierRows=@($accounts | Where-Object { [int]$_.MasterCode1 -eq $supplier })
+    $otherRows=@($accounts | Where-Object { [int]$_.MasterCode1 -ne $supplier })
+    foreach ($a in $accounts) {
+        if ([int]$a.MasterCode1 -le 0) { [void]$errors.Add('E9_ACCOUNT_MASTER_INVALID') }
+        $balance += [decimal]$a.Value1
+    }
+    if ($accounts.Count -lt 2 -or $supplierRows.Count -lt 1 -or
+        $otherRows.Count -lt 1 -or [math]::Abs($balance) -gt [decimal]0.02) {
+        [void]$errors.Add('E9_NATIVE_ACCOUNTS_MISSING_OR_UNBALANCED')
+    }
+    foreach ($i in $items) { $itemTotal += [decimal]$i.D5 }
+    if ($items.Count -lt 1 -or [math]::Abs($itemTotal-$ExpectedGross) -gt [decimal]0.02) {
+        [void]$errors.Add('E9_NATIVE_ITEM_GROSS_MISMATCH')
+    }
+    $expected=@($ExpectedSundries)
+    if ($sundries.Count -ne $expected.Count) {
+        [void]$errors.Add('E9_NATIVE_SUNDRY_ROWCOUNT_MISMATCH')
+    } else {
+        for($n=0;$n -lt $sundries.Count;$n++) {
+            $r=$sundries[$n];$s=$expected[$n]
+            if ([int]$r.SrNo -ne [int]$s.srNo -or
+                [int]$r.MasterCode1 -ne [int]$s.code -or
+                [math]::Abs([decimal]$r.Value3-[decimal]$s.amount) -gt [decimal]0.02) {
+                [void]$errors.Add('E9_NATIVE_SUNDRY_IDENTITY_OR_AMOUNT_LINE_'+($n+1))
+            }
+            # Check an explicitly entered percentage if native BUSY records it.
+            # Other master modes can populate Value1/Value2 differently, so
+            # do not reject them based on a hardcoded configuration profile.
+            if ([decimal]$s.percent -gt 0 -and
+                [math]::Abs([decimal]$r.Value1-[decimal]$s.percent) -gt [decimal]0.02) {
+                [void]$errors.Add('E9_NATIVE_SUNDRY_PERCENT_LINE_'+($n+1))
+            }
+        }
+    }
+    # Reference structure remains generic and must be traceable to supplier.
+    if ($refs.Count -ne 1) { [void]$errors.Add('E9_REFERENCE_ROWS_NOT_ONE') }
+    elseif ($head.Count -eq 1) {
+        $r=$refs[0];$refAmount=[math]::Abs([decimal]$r.Value1)
+        if ([int]$r.RecType -ne 1 -or [int]$r.MasterCode1 -ne $supplier -or
+            [int]$r.Method -notin @(1,3) -or
+            ([string]$r.No).Trim() -cne ([string]$head[0].VchNo).Trim() -or
+            # In native BUSY certain third-ledger adjustments retain a gross
+            # supplier reference; other masters use NET. Both are compared
+            # against values derived from the immutable LOCAL source.
+            ([math]::Abs($refAmount-$ExpectedNet) -gt [decimal]0.02 -and
+             [math]::Abs($refAmount-$ExpectedGross) -gt [decimal]0.02)) {
+            [void]$errors.Add('E9_NATIVE_SUPPLIER_REFERENCE_MISMATCH')
+        }
+        if ([int]$r.Method -eq 1 -and
+            ([int]$r.NewRefVchType -ne 2 -or [int]$r.NewRefVchCode -ne $VchCode)) {
+            [void]$errors.Add('E9_LINKED_REF_POINTER_MISMATCH')
+        }
+        if ([int]$r.Method -eq 3 -and
+            ([int]$r.NewRefVchType -ne 0 -or [int]$r.NewRefVchCode -ne 0)) {
+            [void]$errors.Add('E9_UNLINKED_REF_POINTER_MISMATCH')
+        }
+    }
+    return @{success=($errors.Count -eq 0);headerAmount=$headerAmount;
+        itemTotal=$itemTotal;itemRows=$items.Count;errors=@($errors.ToArray());
+        accountBalance=$balance;accountRows=$accounts.Count;
+        sundryRows=$sundries.Count;referenceRows=$refs.Count}
+}
