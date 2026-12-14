@@ -5672,3 +5672,28 @@ FROM Tran3 WHERE VchType=2 AND VchCode=@Code
         accountBalance=$balance;accountRows=$accounts.Count;
         sundryRows=$sundries.Count;referenceRows=$refs.Count}
 }
+
+
+# E8M: pure, read-only validation of the original manual voucher number.
+# This function performs NO database, ledger, network, or COM actions.
+# For auto-numbered series it is not called; the live native next number wins.
+function Test-E8OriginalManualPurchaseNumber {
+    param([Parameter(Mandatory=$true)]$Data)
+    $original = ([string](Get-OfflineSyncPropertyValue -Object $Data -Names @('requestedVchNo') -DefaultValue '')).Trim()
+    $payload = Get-OfflineSyncPropertyValue -Object $Data -Names @('payload') -DefaultValue $null
+    $captured = ([string](Get-OfflineSyncPropertyValue -Object $payload -Names @('vchNo') -DefaultValue '')).Trim()
+    if (-not $original -or -not $captured) {
+        return @{ success=$false; errorCode='E8_MANUAL_NUMBER_REQUIRED';
+            error='For a native manual-number Purchase series, enter a voucher number when first saving LOCAL.' }
+    }
+    if ($original.Length -gt 50 -or $original -match '[\x00-\x1f]' -or
+        $captured.Length -gt 50 -or $captured -match '[\x00-\x1f]') {
+        return @{ success=$false; errorCode='E8_MANUAL_NUMBER_INVALID';
+            error='Original manual Purchase voucher number has invalid characters or length.' }
+    }
+    if ($original -cne $captured) {
+        return @{ success=$false; errorCode='E8_MANUAL_NUMBER_CHANGED';
+            error='Original manual Purchase number differs from the immutable LOCAL voucher snapshot.' }
+    }
+    return @{ success=$true; vchNo=$original }
+}
