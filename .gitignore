@@ -60,3 +60,6 @@ logs/
 /data/push/worker.pid
 /data/approval_audit/
 # END BusyWeb local-only artifacts (Git cleanup)
+
+# Local BUSY instance registry: may contain database credentials
+/instances.json

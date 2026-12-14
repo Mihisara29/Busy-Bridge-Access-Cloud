@@ -1,0 +1,22 @@
+{
+  "instances": [
+    {
+      "id": "instance_1",
+      "displayName": "Example BUSY21 instance",
+      "busyCom": "REPLACE_WITH_BUSY_COM_IDENTIFIER",
+      "busyPath": "C:\\BUSY21",
+      "dataPath": "C:\\BUSY21\\DATA",
+      "dbType": 1,
+      "sqlServer": "REPLACE_WITH_SQL_SERVER",
+      "sqlUser": "REPLACE_WITH_SQL_USERNAME",
+      "sqlPassword": "REPLACE_WITH_SQL_PASSWORD",
+      "companies": [
+        {
+          "code": "Comp0001",
+          "name": "Example Company",
+          "sqlDatabase": "REPLACE_WITH_COMPANY_DATABASE"
+        }
+      ]
+    }
+  ]
+}
