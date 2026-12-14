@@ -6142,12 +6142,23 @@ WHERE R.VchCode=@p0 AND R.VchType=14 AND R.RecType=1 AND R.Method IN (2,3)
                     -InstanceId  $instanceId `
                     -CompanyCode $companyCode
 
-            } elseif ((@('/busy/offline/sales/items', '/busy/offline/purchase/items') -contains $path) -and $method -eq "GET") {
-                # E14: Strict voucher-specific, authenticated, paginated SQL fiscal
-                # item catalog. Never use the 30-item dropdown endpoint for offline
-                # snapshot preparation; no permissions are broadened here.
-                $catalogVchType = if ($path -eq '/busy/offline/purchase/items') { 2 } else { 9 }
-                if (-not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user) {
+            } elseif ((@('/busy/offline/sales/items', '/busy/offline/purchase/items', '/busy/offline/documents/items') -contains $path) -and $method -eq "GET") {
+                # Voucher-specific, authenticated, paginated native-master catalog.
+                # Document types have their OWN item-group permissions; never
+                # reuse Sale (9) or Purchase (2) access for Orders/Quotations.
+                $catalogVchType = if ($path -eq '/busy/offline/purchase/items') { 2 }
+                    elseif ($path -eq '/busy/offline/sales/items') { 9 }
+                    else {
+                        $documentVchType = Get-QueryStringValue $request.QueryString 'vchType' ''
+                        if (@('12','13','26','27') -contains $documentVchType) { [int]$documentVchType }
+                        else { 0 }
+                    }
+                if ($catalogVchType -eq 0) {
+                    $response.StatusCode = 400
+                    $result = @{success=$false;error='Only Sale Order (12), Purchase Order (13), Sales Quotation (26), and Purchase Quotation (27) are supported by the offline document item catalog.'}
+                }
+                elseif (-not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user) {
+                    $response.StatusCode = 401
                     $result = @{success=$false;error='BUSY user authentication is required.'}
                 }
                 else {
@@ -6182,7 +6193,7 @@ WHERE R.VchCode=@p0 AND R.VchType=14 AND R.RecType=1 AND R.Method IN (2,3)
                 else {
                     $typeText = Get-QueryStringValue $request.QueryString 'vchType' ''
                     $codesText = Get-QueryStringValue $request.QueryString 'codes' ''
-                    if ((@('2','9') -notcontains $typeText) -or
+                    if ((@('2','9','12','13','26','27') -notcontains $typeText) -or
                         $codesText -notmatch '^\d+(,\d+){0,19}$' -or $codesText.Length -gt 220) {
                         $result = @{success=$false;error='Invalid item batch request.'}
                     }
