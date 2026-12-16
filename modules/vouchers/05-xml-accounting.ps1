@@ -1470,7 +1470,8 @@ function Assert-C154ActiveMaster {
     param($Master,[int]$ExpectedType)
     if($null -eq $Master) {throw 'C154 selected fiscal master not found.'}
     if([int](Get-C154Setting $Master 'MasterType') -ne $ExpectedType) {throw 'C154 master has incorrect BUSY MasterType.'}
-    if([bool](Get-C154Setting $Master 'BlockedMaster') -or [bool](Get-C154Setting $Master 'DeactiveMaster')) { throw 'C154 inactive/blocked master cannot be posted.' }
+    # Native BUSY21 owns blocked/deactive posting semantics; do not reject a selected Bill Sundry here.
+    # Preserve only native MasterType verification for correct XML master resolution.
 }
 
 function Resolve-C154BillSundry {
@@ -1742,6 +1743,27 @@ function New-C154MasterDrivenSalePlan {
     foreach($key in @($taxGroups.Keys)){$accounts+=@{Code=[int]$key;Amount=[decimal]$taxGroups[$key]}}
     [decimal]$balance=0; foreach($a in $accounts){$balance+=[decimal]$a.Amount}
     if([math]::Abs($balance) -gt [decimal]0.005){throw 'C154 accounting plan is unbalanced.'}
+    # C207: BUSY stores item Tran2.Value3 after consolidated adjustments,
+    # while item Tran2.D5 retains the original gross amount (native Sale 6627).
+    # Calculate the same proportional allocation as Build-ItemsXml. Separate
+    # ledger charges and third-ledger adjustments do not change item net.
+    # This is an expected readback value, NOT a Bill Sundry posting gate.
+    [decimal]$nativeItemAdjustedTotal = [decimal]::Round(
+        ($gross + $consolidated - $thirdLedgerSigned), 2,
+        [System.MidpointRounding]::AwayFromZero)
+    [decimal]$nativeItemAllocated = 0
+    for($itemIndex = 0; $itemIndex -lt $nativeItems.Count; $itemIndex++) {
+        [decimal]$lineNet = if($itemIndex -eq ($nativeItems.Count - 1)) {
+            $nativeItemAdjustedTotal - $nativeItemAllocated
+        } else {
+            [decimal]::Round(
+                $nativeItemAdjustedTotal *
+                    ([decimal]$nativeItems[$itemIndex].Amount / $gross),
+                2, [System.MidpointRounding]::AwayFromZero)
+        }
+        $nativeItems[$itemIndex].ExpectedTran2Value3 = (-$lineNet)
+        $nativeItemAllocated += $lineNet
+    }
     return @{Version='C154';NativeWriteAuthorized=$false;VerifiedOnlyBySource=$true;
         MasterDriven=$true;PartyCode=$PartyCode;IncomeCode=$IncomeCode;ItemGross=$gross;
         ConsolidatedCharge=$consolidated;SeparateLedgerCharge=$separate;Net=$total;

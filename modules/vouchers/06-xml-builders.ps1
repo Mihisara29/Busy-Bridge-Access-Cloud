@@ -93,7 +93,22 @@ function Build-VoucherXml {
         # Native GIFT VOUCHER item Value3 and D5 remain GROSS (14259).
         # Discount alone distributes the net across ItemDetail.NettAmount.
         # Native LC Services keeps the item gross while its header/customer grows by LC.
-        $saleNetForItems = if ($null -ne $C74GiftContext -or $null -ne $C86LcContext -or $null -ne $C143Context -or $null -ne $C156Context) { $null } else { [decimal]$saleAmounts.Net }
+        # C207: consolidated adjustments affect native ItemDetail.NettAmount;
+        # separate-ledger charges affect header/accounts but not item net.
+        # Third-ledger/gift adjustments also leave item net at gross. Native
+        # Comp0004 Sale 6627: gross 480, Discount 48, item NettAmount 432.
+        # This constructs XML; it does not reject any selected Bill Sundry.
+        $saleNetForItems = if ($null -ne $C156Context) {
+            [decimal]::Round(
+                ([decimal]$C156Context.Plan.ItemGross +
+                 [decimal]$C156Context.Plan.ConsolidatedCharge -
+                 [decimal]$C156Context.Plan.ThirdLedgerSigned),
+                2, [System.MidpointRounding]::AwayFromZero)
+        } elseif ($null -ne $C74GiftContext -or $null -ne $C86LcContext -or $null -ne $C143Context) {
+            $null
+        } else {
+            [decimal]$saleAmounts.Net
+        }
         $billPercentBase = [decimal]$saleAmounts.Gross
     }
     $inputType = if ($Data.inputType) { [int]$Data.inputType } else { 1 }
