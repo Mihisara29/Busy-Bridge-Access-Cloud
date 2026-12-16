@@ -246,6 +246,17 @@ function Create-Voucher {
             if ($c175DiscountTest) { $c175SaveAttempted = $true }
             $saved = $fi.SaveVchFromXML($vchType, $xml, [ref]$errMsg)
             if ($saved -ne $true) {
+                # E4A-DIAG: Diagnostic only. Never print the voucher XML, access token, or full payload.
+                # The original native outcome remains uncertain and all no-retry guards are unchanged.
+                $nativeSaveText = ([string]$errMsg).Trim()
+                if ([string]::IsNullOrWhiteSpace($nativeSaveText)) { $nativeSaveText = '[EMPTY_NATIVE_ERROR]' }
+                $nativeSaveText = ($nativeSaveText -replace '[\r\n\t]+', ' ').Trim()
+                $nativeSaveText = $nativeSaveText -replace '(?i)(password|pwd|token|secret|api[_-]?key)\s*[:=]\s*[^\s;,]+', '$1=[REDACTED]'
+                if ($nativeSaveText.Length -gt 400) {
+                    $nativeSaveText = $nativeSaveText.Substring(0, 400) + '...[TRUNCATED]'
+                }
+                Write-Host ('[BUSY-NATIVE-SAVE-UNSUCCESSFUL] type={0} result={1} nativeError={2}' -f `
+                    $vchType, ([string]$saved), $nativeSaveText) -ForegroundColor Yellow
                 if ($c175DiscountTest) {
                     return @{success=$false;created=$null;doNotRetry=$true;
                         errorCode='C175_NATIVE_SAVE_UNCERTAIN';
