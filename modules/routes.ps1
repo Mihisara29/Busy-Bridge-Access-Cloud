@@ -2539,6 +2539,21 @@ function Start-BUSYServer {
                     }
                 }
 
+            # C211: inspect an EXISTING REVIEW_REQUIRED Purchase using only
+            # immutable server ledger and native SELECTs. No COM or mutations.
+            } elseif ($path -eq '/busy/offline-vouchers/purchase-inspect' -and $method -eq 'GET') {
+                if (-not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user) {
+                    $result=@{success=$false;errorCode='AUTH_REQUIRED';error='Login required.'}
+                    $response.StatusCode=401
+                }
+                else {
+                    $id=Get-QueryStringValue $request.QueryString 'localId' ''
+                    $result=Get-C211PurchaseReviewDiagnostics -LocalId ([string]$id) `
+                        -AuthResult $authResult -InstanceId ([string]$instanceId) `
+                        -CompanyCode ([string]$companyCode)
+                    if ($null -ne $result.httpStatus) {$response.StatusCode=[int]$result.httpStatus}
+                }
+
             # --- LOCAL VOUCHER SYNCHRONIZATION (NEW IMPLEMENTATION) ---
             } elseif ($path -eq "/busy/offline-vouchers/sync" -and $method -eq "POST") {
                 if (-not (Get-Command Invoke-OfflineVoucherSync -ErrorAction SilentlyContinue)) {
