@@ -63,3 +63,11 @@ logs/
 
 # Local BUSY instance registry: may contain database credentials
 /instances.json
+
+# BusyWeb local maintenance backups
+/C203_patched_routes_preserved_20261204-180638.ps1
+/C203_routes_backup_20261204-174656.ps1
+/scripts/busyweb-startup/Restart-BusyWebBackend.ps1.backup-*
+/scripts/busyweb-startup/backups/
+/.env
+*.bak
