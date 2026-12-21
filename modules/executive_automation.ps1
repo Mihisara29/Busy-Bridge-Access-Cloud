@@ -143,6 +143,43 @@ function Get-BusyWebExposureCachedResult {
     if (-not (Test-BusyWebVerifiedExposure -Value $value -InstanceId $InstanceId -CompanyCode $CompanyCode -AsOf $AsOf)) {return $null}
     return $value
 }
+# C223: A previous date is never renamed or presented as today's accounts.
+# If today's independently queued calculation is still pending, we may show
+# only a COMPLETED, fully verified same-company report from this fiscal year,
+# no older than seven calendar days. The original asOf stays unchanged.
+# No COM, SQL, or financial calculation occurs in this HTTP read path.
+function Get-BusyWebEarlierVerifiedExposure {
+    param([string]$InstanceId,[string]$CompanyCode,[string]$AsOf)
+    $requested=$null
+    try {$requested=[datetime]::ParseExact($AsOf,'yyyy-MM-dd',[System.Globalization.CultureInfo]::InvariantCulture)}
+    catch {return $null}
+    $minDate=$requested.AddDays(-7)
+    $files=@(Get-ChildItem -LiteralPath $script:ExecutiveJobRoot -Filter '*.result.json' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 250)
+    $best=$null
+    $bestDate=$null
+    foreach($file in $files) {
+        $value=Read-ExecutiveJobJson -Path $file.FullName
+        if($null -eq $value -or $value.success -ne $true -or [string]$value.section -ne 'exposure' -or
+           [string]$value.instanceId -ine $InstanceId -or [string]$value.companyCode -ine $CompanyCode) {continue}
+        $sourceDate=$null
+        try {$sourceDate=[datetime]::ParseExact([string]$value.asOf,'yyyy-MM-dd',[System.Globalization.CultureInfo]::InvariantCulture)}
+        catch {continue}
+        if($sourceDate -ge $requested -or $sourceDate -lt $minDate) {continue}
+        $sourceFy=if($sourceDate.Month -lt 4){$sourceDate.Year-1}else{$sourceDate.Year}
+        $requestedFy=if($requested.Month -lt 4){$requested.Year-1}else{$requested.Year}
+        if($sourceFy -ne $requestedFy) {continue}
+        $id=([System.IO.Path]::GetFileName($file.Name) -replace '\.result\.json$','')
+        if($id -notmatch '^[a-f0-9]{64}$') {continue}
+        $verified=Get-BusyWebExposureCachedResult -Id $id -InstanceId $InstanceId -CompanyCode $CompanyCode -AsOf ([string]$value.asOf)
+        if($null -ne $verified -and ($null -eq $bestDate -or $sourceDate -gt $bestDate)) {
+            $bestDate=$sourceDate
+            $best=$verified
+        }
+    }
+    return $best
+}
+
 function New-BusyWebExposureResponse {
     param($Snapshot,[string]$RefreshState)
     $copy=@{}
@@ -213,6 +250,9 @@ function Get-BusyWebAutomatedExposure {
         if ($state -in @('queued','running')) {
             if($null -ne $verified){return (New-BusyWebExposureResponse -Snapshot $verified -RefreshState $state)}
             # Never create duplicates, including orphaned processes: operator must inspect.
+            # A prior-day result is explicitly labelled and retains its original asOf.
+            $earlier=Get-BusyWebEarlierVerifiedExposure -InstanceId $InstanceId -CompanyCode $CompanyCode -AsOf $dateText
+            if($null -ne $earlier) {return (New-BusyWebExposureResponse -Snapshot $earlier -RefreshState $state)}
             return @{success=$true;httpStatus=202;data=@{success=$true;status=$state;jobId=$activeId;retryAfterMs=15000}}
         }
         $shouldCreate=($null -eq $verified)
@@ -226,6 +266,11 @@ function Get-BusyWebAutomatedExposure {
         }
         if (-not $shouldCreate) {return (New-BusyWebExposureResponse -Snapshot $verified -RefreshState '')}
         if($state -eq 'failed') {
+            # C224: Recoverable background failure must not hide an older
+            # independently verified report. It remains explicitly dated/stale.
+            # This is read-only and never starts a retry during cooldown.
+            $earlier=Get-BusyWebEarlierVerifiedExposure -InstanceId $InstanceId -CompanyCode $CompanyCode -AsOf $dateText
+            if($null -ne $earlier) {return (New-BusyWebExposureResponse -Snapshot $earlier -RefreshState 'failed')}
             $failureTime=$null
             try{$failureTime=[datetime]::Parse([string]$activeStatus.finishedUtc).ToUniversalTime()}catch{}
             if($null -eq $failureTime -or (([datetime]::UtcNow)-$failureTime).TotalMinutes -lt 60) {
@@ -264,6 +309,8 @@ function Get-BusyWebAutomatedExposure {
         Save-ExecutiveJobJson -Path $pointerPath -Value @{jobId=$id;previousJobId=$lastVerifiedId;section='exposure';createdUtc=$created}
         Write-Host ('[AUTO-EXPOSURE] Queued '+$InstanceId+'/'+$CompanyCode+' '+$dateText+' job='+$id)
         if($null -ne $verified){return (New-BusyWebExposureResponse -Snapshot $verified -RefreshState 'queued')}
+        $earlier=Get-BusyWebEarlierVerifiedExposure -InstanceId $InstanceId -CompanyCode $CompanyCode -AsOf $dateText
+        if($null -ne $earlier) {return (New-BusyWebExposureResponse -Snapshot $earlier -RefreshState 'queued')}
         return @{success=$true;httpStatus=202;data=@{success=$true;status='queued';jobId=$id;retryAfterMs=15000}}
     }
     finally {$lock.Dispose()}
