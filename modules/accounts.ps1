@@ -2033,7 +2033,8 @@ function Get-PartiesDirectDatabase {
         [bool]$AllowAllEligibleRoots = $false,
         [int[]]$AllowedAccountCodes = @(),
         [bool]$EnforceAllAccountAccess = $false,
-        [bool]$AllowAllAccounts = $false
+        [bool]$AllowAllAccounts = $false,
+        [string]$C260FiscalKey = ''
     )
 
     # Fast read-only party/account list.
@@ -2089,6 +2090,9 @@ function Get-PartiesDirectDatabase {
         }
 
         $conn = $ctx.connection
+        if ($C260FiscalKey -and $C260FiscalKey -cne (Get-C260CatalogFiscalKey $ctx)) {
+            return @{success=$false;error='Fiscal party catalog scope changed; no page returned.'}
+        }
         $dbType = if ($null -ne $ctx.dbType) {
             [int]$ctx.dbType
         }
@@ -2819,7 +2823,8 @@ function Get-Parties {
         [bool]$AllowAllEligibleRoots = $false,
         [int[]]$AllowedAccountCodes = @(),
         [bool]$EnforceAllAccountAccess = $false,
-        [bool]$AllowAllAccounts = $false
+        [bool]$AllowAllAccounts = $false,
+        [string]$C260FiscalKey = ''
     )
 
     if ($Page -lt 1) {
@@ -2876,12 +2881,18 @@ function Get-Parties {
         -AllowAllEligibleRoots $AllowAllEligibleRoots `
         -AllowedAccountCodes @($AllowedAccountCodes) `
         -EnforceAllAccountAccess $EnforceAllAccountAccess `
-        -AllowAllAccounts $AllowAllAccounts
+        -AllowAllAccounts $AllowAllAccounts `
+        -C260FiscalKey $C260FiscalKey
 
     if ($null -ne $directResult) {
         return $directResult
     }
 
+    # A C260 shared snapshot requires a verified fiscal direct read. Do not
+    # fall back to an unkeyed COM list for this catalog request only.
+    if ($C260FiscalKey) {
+        return @{success=$false;error='Verified fiscal party lookup unavailable; retry catalog preparation.'}
+    }
     $fi = Connect-BUSY `
         -InstanceId $InstanceId `
         -CompanyCode $CompanyCode

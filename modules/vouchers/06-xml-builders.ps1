@@ -47,7 +47,7 @@ function Get-BusyCloudVoucherNarration2ByCode {
 }
 
 function Build-VoucherXml {
-    param($Data, $Cfg, [int]$VchType, [string]$VchNo, [bool]$SkipBBA = $false, $fi = $null, [string]$Narration2 = '', [bool]$SkipBusyAutoSequence = $false, $C74GiftContext = $null, $C86LcContext = $null, $C143Context = $null, $C156Context = $null)
+    param($Data, $Cfg, [int]$VchType, [string]$VchNo, [bool]$SkipBBA = $false, $fi = $null, [string]$Narration2 = '', [bool]$SkipBusyAutoSequence = $false, $C74GiftContext = $null, $C86LcContext = $null, $C143Context = $null, $C156Context = $null, [string]$InstanceId = '', [string]$CompanyCode = '')
 
     # C60: Offline SQL Sale WEB-numbering owns its sequence in RecType 202.
     # Do not perform a redundant BUSY COM RecType 6 series lookup for that
@@ -86,7 +86,8 @@ function Build-VoucherXml {
             if (-not [bool]$C143Context.NativeWriteAuthorized) { throw 'C143 native write blocked.' }
             @{ Gross=[decimal]$C143Context.Gross; Net=[decimal]$C143Context.Net }
         } else {
-            Get-BCSaleSundryNetTotal -Items $Data.items -BillSundries $Data.billSundries
+            Get-C237FiscalSaleAmounts -Items $Data.items -BillSundries $Data.billSundries `
+                -InstanceId $InstanceId -CompanyCode $CompanyCode
         }
         $grossItemAmt = [double]$saleAmounts.Gross
         $totalAmt = [double]$saleAmounts.Net

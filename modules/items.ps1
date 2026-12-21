@@ -1804,7 +1804,8 @@ function Get-OfflineVoucherItemPage {
         [int[]]$AllowedGroupCodes = @(),
         [bool]$AllowAllItems = $false,
         [int]$Page = 1,
-        [int]$PageSize = 200
+        [int]$PageSize = 200,
+        [string]$C260FiscalKey = ''
     )
     if ([string]::IsNullOrWhiteSpace($InstanceId) -or [string]::IsNullOrWhiteSpace($CompanyCode)) {
         return @{success=$false;error='Authenticated company scope required for offline item catalog.'}
@@ -1814,15 +1815,31 @@ function Get-OfflineVoucherItemPage {
     $ctx = $null; $cmd = $null; $reader = $null
     try {
         $ctx = Get-BusyCloudFastConfigDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
-        if ($null -eq $ctx -or $null -eq $ctx.connection -or [int]$ctx.dbType -ne 1) {
-            throw 'SQL fiscal catalog connection unavailable. Access/BDS catalog paging is not yet supported; no partial cache was written.'
+        if ($null -eq $ctx -or $null -eq $ctx.connection -or @('0','1') -notcontains ([string]$ctx.dbType)) {
+            throw 'Authenticated fiscal catalog connection unavailable; no partial cache was written.'
+        }
+        if ($C260FiscalKey -and $C260FiscalKey -cne (Get-C260CatalogFiscalKey $ctx)) {
+            throw 'Fiscal catalog scope changed; retry after verifying the current company.'
         }
         $conn = $ctx.connection
-        $cmd = $conn.CreateCommand()
-        $cmd.CommandText = 'SELECT DB_NAME()'
-        $databaseName = [string]$cmd.ExecuteScalar()
-        $cmd.Dispose(); $cmd = $null
-        if (-not [string]::Equals($databaseName, [string]$ctx.database, [StringComparison]::OrdinalIgnoreCase)) { throw 'Fiscal database does not match authenticated company context. Refusing offline catalog.' }
+        $accessFiscal = ([int]$ctx.dbType -eq 0)
+        if ($accessFiscal) {
+            # The fiscal BDS path is derived by the native company resolver,
+            # not from a browser query or a different company's shared cache.
+            $fiscalPath = [string]$ctx.database
+            if (-not [System.IO.Path]::IsPathRooted($fiscalPath) -or
+                -not [System.IO.File]::Exists($fiscalPath) -or
+                -not [string]::Equals([string]$conn.DataSource, $fiscalPath, [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Access fiscal database identity could not be verified. Catalog refused.'
+            }
+        }
+        else {
+            $cmd = $conn.CreateCommand()
+            $cmd.CommandText = 'SELECT DB_NAME()'
+            $databaseName = [string]$cmd.ExecuteScalar()
+            $cmd.Dispose(); $cmd = $null
+            if (-not [string]::Equals($databaseName, [string]$ctx.database, [StringComparison]::OrdinalIgnoreCase)) { throw 'Fiscal database does not match authenticated company context. Refusing offline catalog.' }
+        }
         $groupFilter = ''
         if (-not $AllowAllItems) {
             if (@($AllowedGroupCodes).Count -eq 0) {
@@ -1850,15 +1867,26 @@ function Get-OfflineVoucherItemPage {
         if ($offset -gt 25000) { throw 'Catalog paging limit exceeded.' }
         $cmd = $conn.CreateCommand()
         $cmd.CommandTimeout = 45
-        $cmd.CommandText = @"
+        if ($accessFiscal) {
+            # Jet/Access does not implement SQL Server OFFSET/FETCH. Fetch only
+            # the stable prefix required for this page; discard preceding rows.
+            $fetchCount = $offset + $PageSize
+            $cmd.CommandText = "SELECT TOP $fetchCount Code, Name, Alias FROM Master1 WHERE $where ORDER BY Name, Code"
+        }
+        else {
+            $cmd.CommandText = @"
 SELECT Code, Name, Alias FROM Master1
 WHERE $where
 ORDER BY Name, Code
 OFFSET $offset ROWS FETCH NEXT $PageSize ROWS ONLY
 "@
+        }
         $reader = $cmd.ExecuteReader()
         $rows = New-Object 'System.Collections.Generic.List[object]'
+        $seen = 0
         while ($reader.Read()) {
+            $seen++
+            if ($accessFiscal -and $seen -le $offset) { continue }
             $code = [int]$reader.GetValue(0)
             $name = if ($reader.IsDBNull(1)) { '' } else { [string]$reader.GetValue(1) }
             $alias = if ($reader.IsDBNull(2)) { '' } else { [string]$reader.GetValue(2) }
@@ -1890,7 +1918,8 @@ function Get-OfflineVoucherNativeItemDetailsBatch {
         [string]$CompanyCode,
         [int[]]$Codes,
         [int[]]$AllowedGroupCodes = @(),
-        [bool]$AllowAllItems = $false
+        [bool]$AllowAllItems = $false,
+        [string]$C260FiscalKey = ''
     )
     $codesUnique = @($Codes | Where-Object { [int]$_ -gt 0 } | Sort-Object -Unique)
     if ($codesUnique.Count -lt 1 -or $codesUnique.Count -gt 20 -or $codesUnique.Count -ne @($Codes).Count) {
@@ -1902,16 +1931,30 @@ function Get-OfflineVoucherNativeItemDetailsBatch {
     $ctx = $null; $cmd = $null; $reader = $null; $fi = $null
     try {
         $ctx = Get-BusyCloudFastConfigDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
-        if ($null -eq $ctx -or $null -eq $ctx.connection -or [int]$ctx.dbType -ne 1) {
-            throw 'Full offline native detail batching currently supports SQL companies only.'
+        if ($null -eq $ctx -or $null -eq $ctx.connection -or @('0','1') -notcontains ([string]$ctx.dbType)) {
+            throw 'Authenticated fiscal native-detail connection unavailable.'
+        }
+        if ($C260FiscalKey -and $C260FiscalKey -cne (Get-C260CatalogFiscalKey $ctx)) {
+            throw 'Fiscal native item scope changed; no batch returned.'
         }
         $conn = $ctx.connection
-        $cmd = $conn.CreateCommand()
-        $cmd.CommandText = 'SELECT DB_NAME()'
-        $actualDb = [string]$cmd.ExecuteScalar()
-        $cmd.Dispose(); $cmd = $null
-        if (-not [string]::Equals($actualDb,[string]$ctx.database,[StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Native detail fiscal database does not match authenticated context.'
+        if ([int]$ctx.dbType -eq 0) {
+            # Preserve the same verified Access/BDS fiscal identity as paging.
+            $fiscalPath = [string]$ctx.database
+            if (-not [System.IO.Path]::IsPathRooted($fiscalPath) -or
+                -not [System.IO.File]::Exists($fiscalPath) -or
+                -not [string]::Equals([string]$conn.DataSource, $fiscalPath, [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Access native-detail fiscal identity could not be verified.'
+            }
+        }
+        else {
+            $cmd = $conn.CreateCommand()
+            $cmd.CommandText = 'SELECT DB_NAME()'
+            $actualDb = [string]$cmd.ExecuteScalar()
+            $cmd.Dispose(); $cmd = $null
+            if (-not [string]::Equals($actualDb,[string]$ctx.database,[StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Native detail fiscal database does not match authenticated context.'
+            }
         }
         $groupFilter = ''
         if (-not $AllowAllItems) {

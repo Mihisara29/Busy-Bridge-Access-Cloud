@@ -126,6 +126,7 @@ function Test-C73BusyComFiscalContext {
 
 function Connect-BUSY {
     param([string]$InstanceId = "", [string]$CompanyCode = "")
+    if (Get-Command Enter-C258NativeForRequest -ErrorAction SilentlyContinue) { Enter-C258NativeForRequest }
 
     $staticConfig = Get-Config
 

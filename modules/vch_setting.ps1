@@ -3186,35 +3186,54 @@ if ($null -eq $script:BusyCloudLegacyGetVoucherApprovalTypesForUserAccessCom) {
 function Test-BusyCloudAccessConfigDatabase {
     param([string]$DbFile)
 
-    if ([string]::IsNullOrWhiteSpace($DbFile) -or -not (Test-Path -LiteralPath $DbFile)) {
+    if ([string]::IsNullOrWhiteSpace($DbFile) -or -not (Test-Path -LiteralPath $DbFile -PathType Leaf)) {
         return $false
     }
 
     $conn = $null
-    $rdr = $null
     try {
         $conn = Open-BdsConnection -DbFile $DbFile
-        $cmd = $conn.CreateCommand()
-        try { $cmd.CommandTimeout = 3 } catch {}
-        $cmd.CommandText = "SELECT TOP 1 [RecType] FROM [Config]"
-        $rdr = $cmd.ExecuteReader()
+        # C222A: Config alone is NOT proof of a fiscal BDS.  BUSY may keep
+        # authentication/preferences in a separate db.bds that also has Config.
+        # Offline catalogs and native voucher verification need these physical
+        # tables.  Read-only TOP 1 schema probes never mutate BUSY data.
+        foreach ($query in @(
+            'SELECT TOP 1 [RecType] FROM [Config]',
+            'SELECT TOP 1 [Code] FROM [Master1]',
+            'SELECT TOP 1 [VchCode] FROM [Tran1]',
+            'SELECT TOP 1 [RecType] FROM [Tran2]',
+            'SELECT TOP 1 [RecType] FROM [Tran3]',
+            'SELECT TOP 1 [RecType] FROM [Tran4]'
+        )) {
+            $cmd = $null
+            $rdr = $null
+            try {
+                $cmd = $conn.CreateCommand()
+                $cmd.CommandTimeout = 3
+                $cmd.CommandText = $query
+                $rdr = $cmd.ExecuteReader()
+                # Zero rows is valid: this verifies tables/columns, not data.
+            }
+            finally {
+                if ($null -ne $rdr) {
+                    try { $rdr.Close() } catch {}
+                    try { $rdr.Dispose() } catch {}
+                }
+                if ($null -ne $cmd) { try { $cmd.Dispose() } catch {} }
+            }
+        }
         return $true
     }
     catch {
         return $false
     }
     finally {
-        if ($rdr) {
-            try { $rdr.Close() } catch {}
-            try { $rdr.Dispose() } catch {}
-        }
-        if ($conn) {
+        if ($null -ne $conn) {
             try { $conn.Close() } catch {}
             try { $conn.Dispose() } catch {}
         }
     }
 }
-
 function Resolve-BusyCloudFiscalAccessDatabasePath {
     param(
         $Instance,

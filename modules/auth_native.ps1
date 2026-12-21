@@ -1073,14 +1073,14 @@ function Invoke-AuthCheck {
     if (-not $authHeader -or -not $authHeader.StartsWith("Bearer ")) { return @{ allowed = $false; reason = "Missing or invalid token" } }
     $token = $authHeader.Substring(7)
     $entry=$null
-    if ($script:BusyBridgeServiceMode -eq 'Reports') {
+    if ($script:BusyBridgeServiceMode -in @('Reports','Offline')) {
         $entry=Read-BusySharedAuthSession -Token $token
     } elseif ($script:_authCache.ContainsKey($token)) {
         $entry=$script:_authCache[$token]
     }
     if ($null -eq $entry) { return @{ allowed=$false; reason='Invalid token' } }
     if ((Get-Date) -ge ([datetime]$entry.expiry)) {
-        if ($script:BusyBridgeServiceMode -ne 'Reports') { [void]$script:_authCache.Remove($token) }
+        if ($script:BusyBridgeServiceMode -notin @('Reports','Offline')) { [void]$script:_authCache.Remove($token) }
         Remove-BusySharedAuthSession -Token $token
         return @{allowed=$false;reason='Token expired'}
     }

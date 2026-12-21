@@ -1,6 +1,7 @@
 . "$PSScriptRoot\executive_jobs.ps1"
 . "$PSScriptRoot\dashboard.ps1"
 . "$PSScriptRoot\offline_backup_store.ps1"
+. "$PSScriptRoot\offline_catalog_c260.ps1"
 # modules/routes.ps1
 # HTTP Route Handlers — Targeted Native Auth & Audit Trail Integration
 
@@ -1629,8 +1630,13 @@ function Start-BUSYServer {
 
     $listener = New-Object System.Net.HttpListener
     try {
-        $listener.Prefixes.Add("http://*:$Port/")
-        Write-Host "  Added wildcard binding: http://*:$Port" -ForegroundColor Green
+        if ($script:BusyBridgeServiceMode -eq 'Offline') {
+            $listener.Prefixes.Add("http://localhost:$Port/")
+            $listener.Prefixes.Add("http://127.0.0.1:$Port/")
+        } else {
+            $listener.Prefixes.Add("http://*:$Port/")
+            Write-Host "  Added wildcard binding: http://*:$Port" -ForegroundColor Green
+        }
     } catch {
         Write-Host "  Could not add wildcard - run as Administrator" -ForegroundColor Yellow
         $listener = New-Object System.Net.HttpListener
@@ -1673,6 +1679,10 @@ function Start-BUSYServer {
 
         $path   = $request.Url.LocalPath
         $method = $request.HttpMethod
+        if ($script:BusyBridgeServiceMode -eq 'Offline' -and -not (Test-C258OfflineRoute $method $path)) {
+            Send-Response $response @{success=$false;error='This listener serves authenticated offline operations only.'} 404
+            continue
+        }
         # BUSYWEB_REPORT_GUARD_8085_V1
         if ($script:BusyBridgeServiceMode -eq 'Reports') {
             $isReportRead = ($method -eq 'GET' -and (
@@ -1698,16 +1708,36 @@ function Start-BUSYServer {
             }
         }
 
+        $c258Foreground=$null
+        $c258Backup=$null
+        $script:C258Native=$null
+        $script:C258RequestActive=$true
+        $script:C258ReadDeferred=$false
+        $c258Dispatch=$false
+        $c259SyncInvoked=$false
+        $c259SyncPreview=$false
         try {
             $result = $null
             $authResult = $null
+            $c258IsBackup=($path -match '^/busy/offline-backups(?:/|$)')
+            if ($script:BusyBridgeServiceMode -eq 'Main' -and $path -notin @('/health','/auth/me') -and -not $c258IsBackup) {
+                $c258Foreground=Enter-C258Mutex 'Foreground' 30000
+                $c258MainDirect=(Test-C258DirectRead $method $path) -or ($method -eq 'GET' -and $path -eq '/busy/vouchers/items')
+                if($null -ne $c258Foreground -and -not $c258MainDirect){$script:C258Native=Enter-C258Mutex 'Native' 30000}
+                if($null -eq $c258Foreground -or (-not $c258MainDirect -and $null -eq $script:C258Native)){
+                    Send-Response $response @{success=$false;error='BUSY native operation in progress; this LIVE request was not dispatched.';nativeSaveAttempted=$false;dispatchStarted=$false} 503
+                    continue
+                }
+                Update-C258CacheGeneration
+                $c258Dispatch=$true
+            }
 
             # ════════════════════════════════════════════════
             #  PUBLIC ENDPOINTS (no auth required)
             # ════════════════════════════════════════════════
 
             if ($path -eq "/health" -and $method -eq "GET") {
-                $result = @{ success = $true; status = "BUSY Bridge is running"; version = "4.5"; serverId = Get-ServerId }
+                $result = @{ success = $true; status = "BUSY Bridge is running"; version = "4.5"; serverId = Get-ServerId; serviceMode=$script:BusyBridgeServiceMode; port=$Port; offlineProtocol="C258_OFFLINE_V1"; stabilizationVersion="C259"; catalogProtocol="C260_SHARED_V1" }
                 Send-Response $response $result
                 Write-Host "  [OK] $path" -ForegroundColor Green
                 continue
@@ -1759,7 +1789,17 @@ function Start-BUSYServer {
             }
 
             if ($path -eq "/auth/me" -and $method -eq "GET") {
-                $authResult = Invoke-AuthCheck -Request $request
+                if ($script:BusyBridgeServiceMode -eq 'Offline') {
+                    $sessionInstance=$request.Headers['X-Instance-ID']
+                    $sessionCompany=$request.Headers['X-Company-Code']
+                    if(-not $sessionInstance -or -not $sessionCompany){
+                        Send-Response $response @{success=$false;error='Offline session scope required.'} 400
+                        continue
+                    }
+                    $authResult=Invoke-AuthCheck -Request $request -InstanceId $sessionInstance -CompanyCode $sessionCompany
+                } else {
+                    $authResult = Invoke-AuthCheck -Request $request
+                }
                 if (-not $authResult.allowed) {
                     Send-Response $response @{success=$false; error=$authResult.reason} 401
                     Write-Host "  [AUTH FAIL] $($authResult.reason)" -ForegroundColor Red
@@ -1856,11 +1896,11 @@ function Start-BUSYServer {
             $requireAuth  = $true
 
             # Reports listener must never accept the internal bridge-secret bypass.
-            if ($script:BusyBridgeServiceMode -eq 'Reports' -and (-not $instanceId -or -not $companyCode)) {
+            if ($script:BusyBridgeServiceMode -in @('Reports','Offline') -and (-not $instanceId -or -not $companyCode)) {
                 Send-Response $response @{success=$false;error='Authenticated report company scope is required.'} 400
                 continue
             }
-            if ($bridgeSecret -eq $cfg.BRIDGE_SECRET -and -not $instanceId) {
+            if ($script:BusyBridgeServiceMode -ne 'Offline' -and $bridgeSecret -eq $cfg.BRIDGE_SECRET -and -not $instanceId) {
                 $requireAuth = $false
                 $instanceId  = $cfg.INSTANCE_ID
                 $companyCode = $cfg.COMP_CODE
@@ -1879,12 +1919,25 @@ function Start-BUSYServer {
                 }
             }
 
+            if ($script:BusyBridgeServiceMode -eq 'Offline' -and -not $c258IsBackup) {
+                if (-not (Test-C258DirectRead $method $path) -and -not (Enter-C258OfflineNative)) {
+                    Send-Response $response (New-C258DeferredResponse) 503
+                    continue
+                }
+                Update-C258CacheGeneration
+                $c258Dispatch=$true
+            }
             # E19B: authenticated backup storage, never native financial posting.
             if ($path -match '^/busy/offline-backups(?:/|$)') {
-                if ($script:BusyBridgeServiceMode -eq 'Reports' -or $Port -ne 8081 -or
+                if (($script:BusyBridgeServiceMode -notin @('Main','Offline') -or $Port -notin @(8081,8086)) -or
                     -not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user -or
                     [string]::IsNullOrWhiteSpace([string]$authResult.user.name)) {
-                    Send-Response $response @{success=$false;error='Authenticated Main API required for offline backup.'} 403
+                    Send-Response $response @{success=$false;error='Authenticated backup API required.'} 403
+                    continue
+                }
+                $c258Backup=Enter-C258Mutex 'Backup' 0
+                if($null -eq $c258Backup){
+                    Send-Response $response @{success=$false;error='Another backup is in progress; try again later.'} 503
                     continue
                 }
                 $backupUser = ([string]$authResult.user.name).Trim()
@@ -1907,7 +1960,7 @@ function Start-BUSYServer {
                     }
                 } catch {
                     Write-Host ('[E19B BACKUP] Refused: ' + $_.Exception.Message) -ForegroundColor Yellow
-                    Send-Response $response @{success=$false;error='Backup read/write refused. See Main API log; no BUSY voucher was posted.'} 422
+                    Send-Response $response @{success=$false;error='Backup read/write refused. See backup API log; no BUSY voucher was posted.'} 422
                 }
                 continue
             }
@@ -2599,6 +2652,13 @@ function Start-BUSYServer {
                         }
 
                         if ($null -ne $bodyObj) {
+                            if ($script:BusyBridgeServiceMode -eq 'Offline' -and (
+                                [string]$bodyObj.instanceId -ine [string]$instanceId -or
+                                [string]$bodyObj.companyCode -ine [string]$companyCode -or
+                                [string]$bodyObj.userName -ine [string]$authResult.user.name)) {
+                                Send-Response $response @{success=$false;errorCode='OFFLINE_SCOPE_MISMATCH';error='LOCAL voucher scope and authenticated session do not match.';nativeSaveAttempted=$false} 409
+                                continue
+                            }
                             # localId is the permanent idempotency identity. The browser must
                             # send the SAME localId on every retry.
                             $headerKey = ([string]$request.Headers["Idempotency-Key"]).Trim()
@@ -2637,6 +2697,10 @@ function Start-BUSYServer {
                                 # IMPORTANT:
                                 # Instance/company/user are NEVER trusted from IndexedDB.
                                 # The endpoint uses the current authenticated request context.
+                                # C259: capture actual writer dispatch and its exact read-only
+                                # request intent before the result (including a rejection) exists.
+                                $c259SyncPreview=Test-C259SyncRequestPreview $bodyObj
+                                $c259SyncInvoked=$true
                                 $result = Invoke-OfflineVoucherSync `
                                     -Data $bodyObj `
                                     -AuthResult $authResult `
@@ -6157,6 +6221,20 @@ WHERE R.VchCode=@p0 AND R.VchType=14 AND R.RecType=1 AND R.Method IN (2,3)
                     -InstanceId  $instanceId `
                     -CompanyCode $companyCode
 
+            } elseif ($path -eq '/busy/offline/catalog-scope' -and $method -eq 'GET') {
+                # C260: current, authenticated fiscal and exact-list access signatures.
+                # No masters are returned by this route.
+                $catalogTypeText = Get-QueryStringValue $request.QueryString 'vchType' ''
+                if (-not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user) {
+                    $response.StatusCode = 401
+                    $result = @{success=$false;error='BUSY user authentication is required.'}
+                } elseif ($catalogTypeText -notin @('2','3','4','9','10','11','12','13','26','27')) {
+                    $response.StatusCode = 400
+                    $result = @{success=$false;error='Invalid catalog voucher type.'}
+                } else {
+                    $result = Get-C260CatalogScope -AuthResult $authResult -VchType ([int]$catalogTypeText) -InstanceId $instanceId -CompanyCode $companyCode
+                }
+
             } elseif ((@('/busy/offline/sales/items', '/busy/offline/purchase/items', '/busy/offline/documents/items') -contains $path) -and $method -eq "GET") {
                 # Voucher-specific, authenticated, paginated native-master catalog.
                 # Document types have their OWN item-group permissions; never
@@ -6165,12 +6243,12 @@ WHERE R.VchCode=@p0 AND R.VchType=14 AND R.RecType=1 AND R.Method IN (2,3)
                     elseif ($path -eq '/busy/offline/sales/items') { 9 }
                     else {
                         $documentVchType = Get-QueryStringValue $request.QueryString 'vchType' ''
-                        if (@('12','13','26','27') -contains $documentVchType) { [int]$documentVchType }
+                        if (@('3','4','10','11','12','13','26','27') -contains $documentVchType) { [int]$documentVchType }
                         else { 0 }
                     }
                 if ($catalogVchType -eq 0) {
                     $response.StatusCode = 400
-                    $result = @{success=$false;error='Only Sale Order (12), Purchase Order (13), Sales Quotation (26), and Purchase Quotation (27) are supported by the offline document item catalog.'}
+                    $result = @{success=$false;error='Offline document item catalog supports Delivery Order (11), Sale Return (3), GRN (4), Purchase Return (10), and Orders/Quotations (12,13,26,27). Rejecting an unsupported type.'}
                 }
                 elseif (-not $requireAuth -or $null -eq $authResult -or $null -eq $authResult.user) {
                     $response.StatusCode = 401
@@ -6187,7 +6265,12 @@ WHERE R.VchCode=@p0 AND R.VchType=14 AND R.RecType=1 AND R.Method IN (2,3)
                     $catalogPage = 1; $catalogSize = 200
                     [void][int]::TryParse([string]$pageText, [ref]$catalogPage)
                     [void][int]::TryParse([string]$sizeText, [ref]$catalogSize)
-                    if (-not $isAdminCatalog -and @($catalogAccess.groupCodes).Count -eq 0) {
+                    $c260Expected = Get-QueryStringValue $request.QueryString 'c260Scope' ''
+                    if ($c260Expected -and $c260Expected -cne (Get-C260CatalogAccessKey -Kind items -Access $catalogAccess -IsAdmin $isAdminCatalog)) {
+                        $response.StatusCode = 409
+                        $result = @{success=$false;error='Item catalog permissions changed. Recheck current scope before retrying.'}
+                    }
+                    elseif (-not $isAdminCatalog -and @($catalogAccess.groupCodes).Count -eq 0) {
                         $result = @{success=$true;data=@();total=0;page=1;pageSize=200;totalPages=1}
                     }
                     else {
@@ -6195,7 +6278,8 @@ WHERE R.VchCode=@p0 AND R.VchType=14 AND R.RecType=1 AND R.Method IN (2,3)
                             -InstanceId $instanceId -CompanyCode $companyCode `
                             -AllowedGroupCodes @($catalogAccess.groupCodes) `
                             -AllowAllItems ([bool]$isAdminCatalog) `
-                            -Page $catalogPage -PageSize $catalogSize
+                            -Page $catalogPage -PageSize $catalogSize `
+                            -C260FiscalKey (Get-QueryStringValue $request.QueryString 'c260Fiscal' '')
                     }
                 }
 
@@ -6208,7 +6292,7 @@ WHERE R.VchCode=@p0 AND R.VchType=14 AND R.RecType=1 AND R.Method IN (2,3)
                 else {
                     $typeText = Get-QueryStringValue $request.QueryString 'vchType' ''
                     $codesText = Get-QueryStringValue $request.QueryString 'codes' ''
-                    if ((@('2','9','12','13','26','27') -notcontains $typeText) -or
+                    if ((@('2','3','4','9','10','11','12','13','26','27') -notcontains $typeText) -or
                         $codesText -notmatch '^\d+(,\d+){0,19}$' -or $codesText.Length -gt 220) {
                         $result = @{success=$false;error='Invalid item batch request.'}
                     }
@@ -6221,7 +6305,8 @@ WHERE R.VchCode=@p0 AND R.VchType=14 AND R.RecType=1 AND R.Method IN (2,3)
                         $result = Get-OfflineVoucherNativeItemDetailsBatch `
                             -InstanceId $instanceId -CompanyCode $companyCode `
                             -Codes $itemCodes -AllowedGroupCodes @($catalogAccess.groupCodes) `
-                            -AllowAllItems ([bool]$isAdminCatalog)
+                            -AllowAllItems ([bool]$isAdminCatalog) `
+                            -C260FiscalKey (Get-QueryStringValue $request.QueryString 'c260Fiscal' '')
                     }
                 }
 
@@ -6667,16 +6752,23 @@ WHERE R.VchCode=@p0 AND R.VchType=14 AND R.RecType=1 AND R.Method IN (2,3)
                     $activePartyGroups = (@($partyAccess.groupCodes) -join ",")
                     Write-Host "  [PARTY ACCESS] user=$activePartyUser vchType=$partyVchType enforce=$($partyAccess.enforce) groups=[$activePartyGroups] adminAll=$($partyAccess.allEligibleRoots)" -ForegroundColor DarkCyan
 
-                    $result = Get-Parties `
-                        -Search       $searchVal `
-                        -CashBankOnly $isCashBankOnly `
-                        -Page         ([int]$pageVal) `
-                        -PageSize     ([int]$pageSizeVal) `
-                        -InstanceId   $instanceId `
-                        -CompanyCode  $companyCode `
-                        -AllowedGroupCodes @($partyAccess.groupCodes) `
-                        -EnforceGroupAccess ([bool]$partyAccess.enforce) `
-                        -AllowAllEligibleRoots ([bool]$partyAccess.allEligibleRoots)
+                    $c260Expected = Get-QueryStringValue $request.QueryString 'c260Scope' ''
+                    if ($c260Expected -and ($isCashBankOnly -or $searchVal -ne '' -or -not $requireAuth -or $c260Expected -cne (Get-C260CatalogAccessKey -Kind parties -Access $partyAccess))) {
+                        $response.StatusCode = 409
+                        $result = @{success=$false;error='Party catalog permissions changed. Recheck current scope before retrying.'}
+                    } else {
+                        $result = Get-Parties `
+                            -Search       $searchVal `
+                            -CashBankOnly $isCashBankOnly `
+                            -Page         ([int]$pageVal) `
+                            -PageSize     ([int]$pageSizeVal) `
+                            -InstanceId   $instanceId `
+                            -CompanyCode  $companyCode `
+                            -AllowedGroupCodes @($partyAccess.groupCodes) `
+                            -EnforceGroupAccess ([bool]$partyAccess.enforce) `
+                            -AllowAllEligibleRoots ([bool]$partyAccess.allEligibleRoots) `
+                            -C260FiscalKey (Get-QueryStringValue $request.QueryString 'c260Fiscal' '')
+                    }
                 }
 
             } elseif ($path -eq "/busy/cash-bank-accounts" -and $method -eq "GET") {
@@ -6835,6 +6927,10 @@ WHERE R.VchCode=@p0 AND R.VchType=14 AND R.RecType=1 AND R.Method IN (2,3)
                 $response.StatusCode = 404
             }
 
+            if ($script:BusyBridgeServiceMode -eq 'Offline' -and $method -eq 'GET' -and $script:C258ReadDeferred) {
+                Send-Response $response (New-C258ReadDeferredResponse) 503
+                continue
+            }
             Send-Response $response $result
 
             if ($result -and $result.success -eq $true) { Write-Host "[OK] $path" -ForegroundColor Green }
@@ -6842,7 +6938,30 @@ WHERE R.VchCode=@p0 AND R.VchType=14 AND R.RecType=1 AND R.Method IN (2,3)
 
         } catch {
             Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
-            Send-Response $response @{success=$false; error=$_.Exception.Message} 500
+            if ($script:BusyBridgeServiceMode -eq 'Offline' -and $method -eq 'GET' -and $script:C258ReadDeferred) {
+                Send-Response $response (New-C258ReadDeferredResponse) 503
+            } else {
+                Send-Response $response @{success=$false; error=$_.Exception.Message} 500
+            }
+        } finally {
+            try {
+                if($c258Dispatch -and $null -ne $script:C258Native -and $method -in @('POST','PUT','PATCH','DELETE') -and $path -like '/busy/*'){
+                    if($path -eq '/busy/offline-vouchers/sync' -and $method -eq 'POST'){
+                        if(Test-C259SyncCachePublication $c259SyncInvoked $c259SyncPreview $result){
+                            Publish-C258CacheGeneration
+                        }
+                    } elseif((Get-OfflineSyncPropertyValue -Object $result -Names @('previewOnly') -DefaultValue $false) -ne $true){
+                        # Other mutation paths retain the C258 policy.
+                        Publish-C258CacheGeneration
+                    }
+                }
+            } finally {
+                $script:C258RequestActive=$false
+                Exit-C258Mutex $script:C258Native
+                $script:C258Native=$null
+                Exit-C258Mutex $c258Foreground
+                Exit-C258Mutex $c258Backup
+            }
         }
     }
 }

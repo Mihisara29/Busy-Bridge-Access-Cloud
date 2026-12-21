@@ -1,7 +1,7 @@
 # BusyWeb process host - Windows PowerShell 5.1 compatible.
 # This script runs in its own console; launched by Start-BusyWebAll.ps1.
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('Main','Reports','Executive','WhatsApp','Frontend')][string]$Component,
+    [Parameter(Mandatory=$true)][ValidateSet('Main','Reports','Offline','Executive','WhatsApp','Frontend')][string]$Component,
     [string]$BackendRoot = 'C:\Busy-Bridge-Access-Cloud',
     [string]$FrontendRoot = 'C:\busy-bevy - Local',
     [string]$ChromePath = ''
@@ -17,9 +17,28 @@ try {
             $env:BUSYCLOUD_C156_MASTER_DRIVEN_TEST_GATE = '1'
             $env:BUSYCLOUD_C153_COMP0005_ADDITIVE_GATE = '0'
             $env:BUSYCLOUD_C145_COMP0005_TEST_GATE = '0'
+            # C230: user approved native auto sync across their TEST companies.
+            # Only this Main child receives the switches; all posting still
+            # requires authenticated scoped preflight, durable UUID claim and
+            # one COM attempt. Restore the C230 backup to disable globally.
+            $env:BUSYWEB_C226_NATIVE_POSTING = '1'
+            $env:BUSYWEB_C227_AUTO_DOC_SYNC = '1'
             Write-Host '[C168-MAIN] Comp0005 TEST masterDrivenGate=1; C145/C153 gates=0' -ForegroundColor Yellow
+            Write-Host '[C230-MAIN] Four-document native/auto posting ENABLED for test companies (3/4/10/11)' -ForegroundColor Yellow
             Set-Location -LiteralPath $BackendRoot
             & (Join-Path $BackendRoot 'busy_api.ps1') -Port 8081 -ServiceMode Main
+            break
+        }
+        'Offline' {
+            if ([IntPtr]::Size -ne 4) { throw 'Offline requires 32-bit PowerShell for BUSY COM.' }
+            # Preserve the existing native writer configuration; no company-specific additions.
+            $env:BUSYCLOUD_C156_MASTER_DRIVEN_TEST_GATE = '1'
+            $env:BUSYCLOUD_C153_COMP0005_ADDITIVE_GATE = '0'
+            $env:BUSYCLOUD_C145_COMP0005_TEST_GATE = '0'
+            $env:BUSYWEB_C226_NATIVE_POSTING = '1'
+            $env:BUSYWEB_C227_AUTO_DOC_SYNC = '1'
+            Set-Location -LiteralPath $BackendRoot
+            & (Join-Path $BackendRoot 'busy_api.ps1') -Port 8086 -ServiceMode Offline
             break
         }
         'Reports' {

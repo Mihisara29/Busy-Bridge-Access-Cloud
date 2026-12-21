@@ -2,7 +2,7 @@
 # Extracted from vouchers.ps1. Keep functions behavior-compatible with the monolith.
 
 function Create-Voucher {
-    param($Data, [string]$InstanceId = "", [string]$CompanyCode = "", [string]$ValidatedPdcDate = "", [string]$ExpectedPdcVoucherNo = "", [bool]$OfflineSyncSale = $false)
+    param($Data, [string]$InstanceId = "", [string]$CompanyCode = "", [string]$ValidatedPdcDate = "", [string]$ExpectedPdcVoucherNo = "", [bool]$OfflineSyncSale = $false, [string]$C257ExpectedNumber = "", $C257FiscalContext = $null)
 
     $vchType = [int]$Data.vchType
     $cfg = $script:VoucherConfig[$vchType]
@@ -135,6 +135,44 @@ function Create-Voucher {
             }
 
 
+            # C257: server-only pre-save guard. All normal LIVE paths unchanged.
+            if ($C257ExpectedNumber) {
+                if (-not $OfflineSyncSale -or $vchType -notin @(14,19) -or
+                    $vchNo -cne $C257ExpectedNumber -or $null -eq $C257FiscalContext) {
+                    throw 'C257 expected accounting number or context changed.'
+                }
+                Get-C257Approval $vchType $InstanceId $CompanyCode
+                $nowNumber=Get-EffectiveNumberingConfig -VchType $vchType -SeriesName $seriesName -VoucherDate $voucherDate.ToString('yyyy-MM-dd') -InstanceId $InstanceId -CompanyCode $CompanyCode
+                if($nowNumber.success -ne $true){throw 'C257 current numbering unavailable before save.'}
+                $nowCfg=Get-OfflineSyncPropertyValue -Object $nowNumber -Names @('data') -DefaultValue $nowNumber
+                $nowAuto=ConvertTo-OfflineSyncBool (Get-OfflineSyncPropertyValue -Object $nowCfg -Names @('is_auto','isAuto') -DefaultValue $false)
+                if($nowAuto -and ([string](Get-OfflineSyncPropertyValue -Object $nowCfg -Names @('next_vch_no','nextVchNo') -DefaultValue '')).Trim() -cne $C257ExpectedNumber){
+                    throw 'C257 native auto number changed before save; no native COM attempt.'
+                }
+                if ([int]$C257FiscalContext.dbType -eq 1) {
+                    $rs=$null
+                    try {
+                        $rs=$fi.GetRecordset('SELECT DB_NAME() AS ActiveDB')
+                        if ($null -eq $rs -or $rs.EOF -or ([string]$rs.Fields.Item('ActiveDB').Value).Trim() -ine ([string]$C257FiscalContext.database).Trim()) {
+                            throw 'C257 SQL COM fiscal database mismatch.'
+                        }
+                    } finally { if($null -ne $rs){try{$rs.Close()}catch{};try{[void][Runtime.InteropServices.Marshal]::ReleaseComObject($rs)}catch{}} }
+                } else {
+                    # Access OpenDB has no DB_NAME(); compare a native witness
+                    # from the selected fiscal BDS against the active COM view.
+                    $w=@(Get-C257Rows $C257FiscalContext.connection $false 'SELECT TOP 1 VchCode,VchType,VchNo,[Date] FROM Tran1 ORDER BY VchCode DESC')
+                    if($w.Count -ne 1){throw 'C257 Access fiscal evidence unavailable.'}
+                    $rs=$null
+                    try {
+                        $rs=$fi.GetRecordset('SELECT TOP 1 VchCode,VchType,VchNo,[Date] FROM Tran1 ORDER BY VchCode DESC')
+                        if($null -eq $rs -or $rs.EOF -or [int]$rs.Fields.Item('VchCode').Value -ne [int]$w[0].VchCode -or
+                           [int]$rs.Fields.Item('VchType').Value -ne [int]$w[0].VchType -or
+                           ([string]$rs.Fields.Item('VchNo').Value).Trim() -cne ([string]$w[0].VchNo).Trim() -or
+                           (Get-OfflineSyncDateKey -Value ($rs.Fields.Item('Date').Value)) -cne (Get-OfflineSyncDateKey -Value $w[0].Date)){throw 'C257 Access COM/BDS fiscal witness mismatch.'}
+                    } finally {if($null -ne $rs){try{$rs.Close()}catch{};try{[void][Runtime.InteropServices.Marshal]::ReleaseComObject($rs)}catch{}}}
+                }
+            }
+
             $exists = Test-VoucherNumberExists -fi $fi -VchType $vchType -SeriesName $seriesName -VchNo $vchNo `
                 -InstanceId $InstanceId -CompanyCode $CompanyCode
             if ($exists) {
@@ -160,7 +198,7 @@ function Create-Voucher {
                 }
                 # Convert the standard browser New Reference into a server-owned
                 # net-amount New Reference using final verified voucher number.
-                $c175NetCalc = Get-BCSaleSundryNetTotal -Items $Data.items -BillSundries $Data.billSundries
+                $c175NetCalc = Get-BCSaleSundryNetTotal -Items $Data.items -BillSundries $Data.billSundries -InstanceId $InstanceId -CompanyCode $CompanyCode
                 $Data.refEntries = @(@{srNo=1;refType=1;refNo=$vchNo;
                     amount=[decimal]$c175NetCalc.Net;dueDate=$Data.date})
             }
@@ -171,14 +209,15 @@ function Create-Voucher {
             } else {
                 Build-VoucherXml -Data $Data -Cfg $cfg -VchType $vchType -VchNo $vchNo -SkipBBA $skipBBA -fi $fi -Narration2 $busyCloudNarration2 `
                     -SkipBusyAutoSequence ($vchType -eq 9 -and $adminConfig.source -eq 'WEB' -and [bool]$adminConfig.is_active) `
-                    -C74GiftContext $c74GiftContext -C86LcContext $c86LcContext -C143Context $c143Context -C156Context $c156Context
+                    -C74GiftContext $c74GiftContext -C86LcContext $c86LcContext -C143Context $c143Context -C156Context $c156Context `
+                    -InstanceId $InstanceId -CompanyCode $CompanyCode
             }
 
             # C175: validate that the legacy XML still includes the Discount
             # sundry, correct net total and exactly balanced accounting before
             # allowing the one native COM attempt. Never silently omit the sundry.
             if ($c175DiscountTest) {
-                $c175Calc = Get-BCSaleSundryNetTotal -Items $Data.items -BillSundries $Data.billSundries
+                $c175Calc = Get-BCSaleSundryNetTotal -Items $Data.items -BillSundries $Data.billSundries -InstanceId $InstanceId -CompanyCode $CompanyCode
                 $c175Parsed = [xml]$xml
                 $c175Bs = @($c175Parsed.SelectNodes('//BillSundries/BSDetail'))
                 if ($c175Bs.Count -ne 1 -or
@@ -728,7 +767,8 @@ function Modify-Voucher {
                     -VchNo ([string]$Data.vchNo) `
                     -SkipBBA $skipBBA `
                     -fi $fi `
-                    -Narration2 $busyCloudNarration2
+                    -Narration2 $busyCloudNarration2 `
+                    -InstanceId $InstanceId -CompanyCode $CompanyCode
             }
 
             $errMsg = ""

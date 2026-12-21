@@ -274,37 +274,72 @@ WHERE Code IN (1088,1185,4212)
         ItemCode=1185;CustomerCode=4212;ReferenceAmount=$total}
 }
 
-function Get-BCSaleSundryNetTotal {
-    param($Items, $BillSundries)
-
-    [decimal]$gross = 0
+# C238: Bill Sundry configuration is READ ONLY. For a company-authenticated
+# Sale, native Master1.I1 supplies the add/subtract arithmetic used to build
+# the XML header; no Bill Sundry allowlist, blocked/deactive test, name-based
+# classification or developer-defined posting permission is applied here.
+# BUSY21 alone determines whether SaveVchFromXML accepts the chosen rows.
+# The fiscal snapshot is also needed to avoid manufacturing an incorrect total.
+function Get-C237FiscalSaleAmounts {
+    param($Items,$BillSundries,[string]$InstanceId,[string]$CompanyCode)
+    [decimal]$gross=0
     foreach ($item in @($Items)) {
-        if ([string]::IsNullOrWhiteSpace([string]$item.itemName)) { continue }
-        [decimal]$lineAmount = [decimal]$item.amount
-        if ($lineAmount -lt 0) { throw 'Negative Sale item amount is not supported by the net posting safety check.' }
-        $gross += $lineAmount
+        if ($null -eq $item -or [string]::IsNullOrWhiteSpace([string]$item.itemName)) {continue}
+        $gross += [decimal]$item.amount
     }
-    $gross = [decimal]::Round($gross, 2, [System.MidpointRounding]::AwayFromZero)
-    if ($gross -le 0) { throw 'Sale with bill sundries must have a positive item total.' }
-
-    [decimal]$net = $gross
-    foreach ($bs in @($BillSundries)) {
-        if ($null -eq $bs) { continue }
-        $name = ([string]$bs.name).Trim()
-        $amount = [math]::Abs([decimal]$bs.amount)
-        if ($amount -eq 0) { continue }
-        if ([string]::IsNullOrWhiteSpace($name)) {
-            throw 'Cannot post a nonzero unnamed Bill Sundry.'
+    [decimal]$net=$gross
+    $ctx=$null
+    try {
+        $ctx=Get-BusyCloudFastConfigDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
+        if ($null -eq $ctx -or $null -eq $ctx.connection) {
+            throw 'Current fiscal database unavailable for XML amount construction.'
         }
-        # This targeted patch is validated for subtractive Bill Sundries only.
-        # Tax, freight or other positive sundries may require separate accounting
-        # allocations in BUSY; reject until their native posting parity is known.
-        if ($name -match '(?i)discount|less|\(-\)') { $net -= $amount }
-        else { throw "Unsupported additive Sale Bill Sundry '$name' in the discount net-posting safety patch." }
+        $sql=([int]$ctx.dbType -eq 1)
+        foreach ($bs in @($BillSundries)) {
+            if ($null -eq $bs -or [string]::IsNullOrWhiteSpace([string]$bs.name)) {continue}
+            [decimal]$amount=[math]::Abs([decimal]$bs.amount)
+            if ($amount -eq 0) {continue}
+            $code=0
+            try {$code=[int]$bs.masterCode} catch {}
+            if ($code -gt 0) {
+                $rows=@(Get-C192NativeReadRows -Connection $ctx.connection -IsSqlServer $sql `
+                    -Sql 'SELECT Code,Name,I1 FROM Master1 WHERE MasterType=9 AND Code=@Code' `
+                    -Parameters @{Code=$code})
+            } else {
+                $name=([string]$bs.name).Trim()
+                $rows=@(Get-C192NativeReadRows -Connection $ctx.connection -IsSqlServer $sql `
+                    -Sql 'SELECT Code,Name,I1 FROM Master1 WHERE MasterType=9 AND LTRIM(RTRIM(Name))=@Name' `
+                    -Parameters @{Name=$name})
+            }
+            # Read the existing fiscal master for construction, not for
+            # custom posting approval. Never check blocked/deactive, names,
+            # denominations, configured accounting modes or code allowlists.
+            if ($rows.Count -eq 0) {
+                throw 'Current fiscal Bill Sundry master data is unavailable to construct the Sale XML amount.'
+            }
+            $direction=[int]$rows[0].I1
+            if ($direction -eq 0) { $net -= $amount }
+            elseif ($direction -eq 1) { $net += $amount }
+            else {
+                # Do not guess accounting arithmetic: this is an XML
+                # construction failure, not a custom Bill Sundry rejection.
+                throw 'Current native Bill Sundry arithmetic direction cannot be determined for XML construction.'
+            }
+        }
+        return @{Gross=[decimal]::Round($gross,2);Net=[decimal]::Round($net,2)}
+    } finally {
+        if ($null -ne $ctx -and $null -ne $ctx.connection) {
+            try {$ctx.connection.Dispose()}catch{}
+        }
     }
-    $net = [decimal]::Round($net, 2, [System.MidpointRounding]::AwayFromZero)
-    if ($net -lt 0) { throw 'Bill sundries cannot exceed the Sale gross amount.' }
-    return @{ Gross = $gross; Net = $net }
+}
+
+function Get-BCSaleSundryNetTotal {
+    param($Items,$BillSundries,[string]$InstanceId,[string]$CompanyCode)
+    # Backward-compatible name: no English-name classifier, no Sundry whitelist.
+    # Current native company masters provide the arithmetic to build XML.
+    return Get-C237FiscalSaleAmounts -Items $Items -BillSundries $BillSundries `
+        -InstanceId $InstanceId -CompanyCode $CompanyCode
 }
 
 function Build-BillSundriesXml {
@@ -1220,206 +1255,28 @@ function Test-C108SaleSundryPreflight {
         [string]$CompanyCode,
         [bool]$OfflineSyncSale = $false
     )
-    $giftContext = $null
-    $lcContext = $null
-    $c143Context = $null
-    if ($null -eq $Data -or [int]$Data.vchType -ne 9) {
-        return @{success=$true;Kind='NOT_SALE';C74GiftContext=$null;C86LcContext=$null}
-    }
-    if ($null -eq $Data.billSundries -or @($Data.billSundries).Count -eq 0) {
-        return @{success=$true;Kind='NO_SUNDRIES';C74GiftContext=$null;C86LcContext=$null}
-    }
-    try {
-        # C192: every authenticated company configured in instances.json enters
-        # the same native-master-driven planner for a Sale with Bill Sundries.
-        # No Bill Sundry name/code whitelist and no special narration token.
-        if(Test-C192ConfiguredCompanySundryMode -InstanceId $InstanceId -CompanyCode $CompanyCode){
-            $c192=Get-C156MasterDrivenContext -Data $Data -InstanceId $InstanceId `
-                -CompanyCode $CompanyCode -OfflineSyncSale $OfflineSyncSale
-            if($null -eq $c192 -or -not [bool]$c192.NativeWriteAuthorized){
-                throw 'C192 could not construct the current-company accounting context.'
-            }
-            Write-Host ('  [C192 CONFIGURED COMPANY {0}/{1}] mode={2} items={3} sundries={4} nativeHeader={5}; COM NOT YET CALLED' -f `
-                $InstanceId,$CompanyCode,$(if($OfflineSyncSale){'LOCAL'}else{'LIVE'}), `
-                @($Data.items|Where-Object{$null -ne $_ -and $_.itemName}).Count, `
-                @($Data.billSundries|Where-Object{$null -ne $_ -and $_.name}).Count, `
-                [string]$c192.Plan.NativeHeaderAmount) -ForegroundColor Yellow
-            return @{success=$true;Kind='C156_MASTER_DRIVEN_TEST';C74GiftContext=$null;
-                C86LcContext=$null;C143Context=$null;C156Context=$c192}
-        }
-        # C175/C176: TEMPORARY SINGLE-DISCOUNT COM EXPERIMENT ONLY.
-        # C175 LIVE requires C175-DISCOUNT-COM-TEST; C176 LOCAL requires
-        # C176-LOCAL-DISCOUNT-COM-TEST. Both reuse the already-tested legacy
-        # Discount XML path, not a generic bypass for arbitrary Bill Sundries.
-        # LOCAL retains its ledger, NUMBERING, POSTING_TO_BUSY crash boundary,
-        # idempotency and fail-closed native SQL readback in offline_voucher_sync.ps1.
-        # C186: operator-requested LOCAL experimentation with native fiscal
-        # master settings. No selected sundry name/code list is consulted.
-        # C188: the operator's enabled LOCAL test applies to ALL selected native
-        # Bill Sundries in Comp0005, regardless of narration/master names/codes.
-        # Selection is not an implicit posting approval: actual BUSY readback must match.
-        if ($OfflineSyncSale -and $InstanceId -ceq 'instance_2' -and
-            $CompanyCode -ceq 'Comp0005' -and
-            (Test-C156MasterTestGate) -and (Test-C186LocalExperimentGate)) {
-            $c186Context=Get-C156MasterDrivenContext -Data $Data -InstanceId $InstanceId -CompanyCode $CompanyCode -OfflineSyncSale $true
-            if($null -eq $c186Context -or -not [bool]$c186Context.C186Experiment){
-                throw 'C186 native master plan could not be built.'
-            }
-            Write-Host ('  [C186 LOCAL EXPERIMENT] items={0} sundries={1} projectedNet={2}; native COM has NOT run.' -f
-                @($Data.items|Where-Object{$null -ne $_ -and $_.itemName}).Count,
-                @($Data.billSundries|Where-Object{$null -ne $_ -and $_.name}).Count,
-                [string]$c186Context.Plan.Net) -ForegroundColor Yellow
-            return @{success=$true;Kind='C156_MASTER_DRIVEN_TEST';C74GiftContext=$null;
-                C86LcContext=$null;C143Context=$null;C156Context=$c186Context}
-        }
-        # C187: separate LIVE Comp0005 experimental path. The same native
-        # fiscal-master-driven plan as C186 is used, not the C154 whitelist.
-        # Existing C186 LOCAL and ordinary LIVE paths remain unchanged.
-        # C188: LIVE routes by test company + opt-in process flags, not the
-        # voucher narration. Any native master code selected by the user enters
-        # the same experimental master resolver (not C154's whitelist).
-        if (-not $OfflineSyncSale -and $InstanceId -ceq 'instance_2' -and
-            $CompanyCode -ceq 'Comp0005' -and
-            (Test-C156MasterTestGate) -and (Test-C187LiveExperimentGate)) {
-            $c187Context=Get-C156MasterDrivenContext -Data $Data -InstanceId $InstanceId -CompanyCode $CompanyCode -OfflineSyncSale $false
-            if($null -eq $c187Context -or -not [bool]$c187Context.C187LiveExperiment){
-                throw 'C187 native fiscal master plan could not be created.'
-            }
-            Write-Host ('  [C187 LIVE EXPERIMENT] items={0} sundries={1} projectedNet={2}; native COM has NOT run.' -f
-                @($Data.items|Where-Object{$null -ne $_ -and $_.itemName}).Count,
-                @($Data.billSundries|Where-Object{$null -ne $_ -and $_.name}).Count,
-                [string]$c187Context.Plan.Net) -ForegroundColor Yellow
-            return @{success=$true;Kind='C156_MASTER_DRIVEN_TEST';C74GiftContext=$null;
-                C86LcContext=$null;C143Context=$null;C156Context=$c187Context}
-        }
-        $c176LocalDiscount = ($OfflineSyncSale -and
-            ([string]$Data.narration).Trim() -ceq 'C176-LOCAL-DISCOUNT-COM-TEST')
-        $c175LiveDiscount = (-not $OfflineSyncSale -and
-            ([string]$Data.narration).Trim() -ceq 'C175-DISCOUNT-COM-TEST')
-        if ($InstanceId -ceq 'instance_2' -and $CompanyCode -ceq 'Comp0005' -and
-            ($c175LiveDiscount -or $c176LocalDiscount) -and
-            ([string]$Data.vchSeries).Trim() -ceq 'TAX_OTHERS' -and
-            ([string]$Data.saleType).Trim() -ceq 'Services' -and
-            $null -eq $Data.settlements -and $null -eq $Data.linkedOrder -and
-            @($Data.refEntries|Where-Object{$null -ne $_}).Count -le 1) {
-            $activeBs = @($Data.billSundries | Where-Object {
-                $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.name)
-            })
-            $c175Refs = @($Data.refEntries|Where-Object{$null -ne $_})
-            if (($c175Refs.Count -eq 0 -or [int]$c175Refs[0].refType -eq 1) -and
-                $activeBs.Count -eq 1 -and
-                ([string]$activeBs[0].name).Trim() -ceq 'Discount' -and
-                [int]$activeBs[0].masterCode -eq 1103 -and
-                [decimal]$activeBs[0].amount -gt 0 -and
-                [decimal]$activeBs[0].percentVal -gt 0 -and
-                [decimal]$activeBs[0].percentVal -le 100) {
-                # Verify fiscal SQL context before allowing the native save path.
-                $c175Sql = $null
-                try {
-                    $c175Ctx = Get-BusyCloudFastConfigDbContext -InstanceId $InstanceId -CompanyCode $CompanyCode
-                    if ($null -eq $c175Ctx -or [int]$c175Ctx.dbType -ne 1 -or
-                        ([string]$c175Ctx.database) -cne 'BusyComp0005_db12026') {
-                        throw 'C175 wrong fiscal database; no save authorized.'
-                    }
-                    $c175Sql = $c175Ctx.connection
-                    if ($null -eq $c175Sql) { throw 'C175 no fiscal SQL connection.' }
-                    # Validate native Discount identity, mode and active status.
-                    $mCmd = $c175Sql.CreateCommand()
-                    $mCmd.CommandText = @'
-SELECT COUNT(*) FROM dbo.Master1
-WHERE Code=1103 AND MasterType=9 AND LTRIM(RTRIM(Name))='Discount'
-  AND I1=0 AND I2=1
-  AND ISNULL(BlockedMaster,0)=0 AND ISNULL(DeactiveMaster,0)=0
-'@
-                    $mCmd.CommandTimeout = 10
-                    if ([int]$mCmd.ExecuteScalar() -ne 1) {
-                        throw 'C175 native Discount master changed; no save authorized.'
-                    }
-                # Resolve the actual Sales Type income ledger from active fiscal
-                # master settings; legacy default 'Sales' is not authoritative.
-                $incomeCmd = $c175Sql.CreateCommand()
-                $incomeCmd.CommandText = @'
-SELECT L.Name
-FROM dbo.Master1 S INNER JOIN dbo.Master1 L ON L.Code=S.CM1 AND L.MasterType=2
-WHERE S.MasterType=13 AND LTRIM(RTRIM(S.Name))='Services'
-  AND ISNULL(S.BlockedMaster,0)=0 AND ISNULL(S.DeactiveMaster,0)=0
-  AND ISNULL(L.BlockedMaster,0)=0 AND ISNULL(L.DeactiveMaster,0)=0
-'@
-                $incomeCmd.CommandTimeout = 10
-                $c175IncomeName = [string]$incomeCmd.ExecuteScalar()
-                if ([string]::IsNullOrWhiteSpace($c175IncomeName)) {
-                    throw 'C175 active Services income account missing.'
+    # C238: compatibility name only. NO Bill Sundry allowlist, blocked or
+    # deactive status, hardcoded company/code/profile or custom posting gate.
+    # Optional native-master accounting projection is used to construct XML,
+    # not to approve or reject the selected Bill Sundries.
+    $plan=$null
+    if ($null -ne $Data -and [int]$Data.vchType -eq 9 -and
+        @($Data.billSundries | Where-Object {$null -ne $_}).Count -gt 0) {
+        try {
+            if (Test-C192ConfiguredCompanySundryMode -InstanceId $InstanceId -CompanyCode $CompanyCode) {
+                $candidate=Get-C156MasterDrivenContext -Data $Data -InstanceId $InstanceId `
+                    -CompanyCode $CompanyCode -OfflineSyncSale $OfflineSyncSale
+                if ($null -ne $candidate -and [bool]$candidate.NativeWriteAuthorized) {
+                    $plan=$candidate
                 }
-                }
-                finally { if ($null -ne $c175Sql) {try {$c175Sql.Dispose()} catch {}} }
-                # The native COM layer will receive the old-style Discount XML.
-                # Financial totals still come from the legacy net-only Discount path.
-                $c175CalcCheck = Get-BCSaleSundryNetTotal -Items $Data.items -BillSundries $activeBs
-                $c175DiscExpected = [decimal]::Round(
-                    ([decimal]$c175CalcCheck.Gross * [decimal]$activeBs[0].percentVal) / [decimal]100,
-                    2, [System.MidpointRounding]::AwayFromZero)
-                if ([math]::Abs([decimal]$activeBs[0].amount-$c175DiscExpected) -gt [decimal]0.01) {
-                    throw 'C175 on-screen discount amount does not match percentage/base.'
-                }
-                if ($c176LocalDiscount) {
-                    Write-Host '  [C176 LOCAL DISCOUNT] Temporary C154 rule bypass after master/fiscal verification; COM has NOT been called yet.' -ForegroundColor Yellow
-                } else {
-                    Write-Host '  [C175 DISCOUNT TEST] C154 classifier bypassed for this one LIVE Discount; COM has NOT been called yet.' -ForegroundColor Yellow
-                }
-                return @{success=$true;Kind='C175_DISCOUNT_COM_TEST';
-                    IncomeAccount=[string]$c175IncomeName;
-                    C74GiftContext=$null;C86LcContext=$null;C143Context=$null;C156Context=$null}
             }
-        }
-        # C156: resolve CURRENT fiscal master settings, not developer-selected names.
-        $c156Context = Get-C156MasterDrivenContext -Data $Data `
-            -InstanceId $InstanceId -CompanyCode $CompanyCode -OfflineSyncSale $OfflineSyncSale
-        if ($null -ne $c156Context) {
-            return @{success=$true;Kind='C156_MASTER_DRIVEN_TEST';
-                C74GiftContext=$null;C86LcContext=$null;C143Context=$null;C156Context=$c156Context}
-        }
-        # C153 explicit test marker is routed first. Never fall through to a
-        # legacy verifier after a C153 validation or native-save decision.
-        $c153Context = Get-C153TestAdditiveContext -Data $Data `
-            -InstanceId $InstanceId -CompanyCode $CompanyCode
-        if ($null -ne $c153Context) {
-            return @{success=$true;Kind='C153_GENERAL_ADDITIVE_TEST_ONLY';
-                C74GiftContext=$null;C86LcContext=$null;C143Context=$c153Context}
-        }
-        # C143: recognize the two EXACT mixed shapes before C86's LC-only pilot.
-        # The new profile is disabled by default and cannot authorize Comp0005.
-        $c143Context = Get-C143TestCloneContext -Data $Data `
-            -InstanceId $InstanceId -CompanyCode $CompanyCode
-        if ($null -ne $c143Context) {
-            return @{success=$true;Kind='C145_COMP0005_EXPLICIT_TEST_PROFILE';
-                C74GiftContext=$null;C86LcContext=$null;C143Context=$c143Context}
-        }
-        $giftContext = Get-C74GiftSaleContext -Data $Data -InstanceId $InstanceId -CompanyCode $CompanyCode
-        if ($null -ne $giftContext) {
-            return @{success=$true;Kind='C74_EXISTING_GIFT_PILOT';C74GiftContext=$giftContext;C86LcContext=$null}
-        }
-        $lcContext = Get-C86LcServiceSaleContext -Data $Data -InstanceId $InstanceId `
-            -CompanyCode $CompanyCode -OfflineSyncSale $OfflineSyncSale
-        if ($null -ne $lcContext) {
-            return @{success=$true;Kind='C86_EXISTING_LC_PILOT';C74GiftContext=$null;C86LcContext=$lcContext}
-        }
-        # This is the SAME restrictive fallback previously used by Create-Voucher.
-        # Never interpret a similar native Master1 shape as permission to post.
-        $null = Get-BCSaleSundryNetTotal -Items $Data.items -BillSundries $Data.billSundries
-        return @{success=$true;Kind='EXISTING_DISCOUNT_FALLBACK';C74GiftContext=$null;C86LcContext=$null}
-    }
-    catch {
-        return @{
-            success=$false
-            Kind='PRE_NATIVE_VALIDATION_REJECTED'
-            errorCode='C108_SALE_SUNDRY_PRE_SAVE_REJECTED'
-            error=('Bill Sundry cannot be safely posted with the currently verified native rules. ' + $_.Exception.Message)
-            created=$false
-            doNotRetry=$true
-            C74GiftContext=$null
-            C86LcContext=$null
+        } catch {
+            # The fallback computes XML amounts from the native fiscal I1.
+            Write-Host '  [C238 NATIVE XML] Optional fiscal projection unavailable; use current native Bill Sundry arithmetic.' -ForegroundColor DarkCyan
         }
     }
+    return @{success=$true;Kind='NATIVE_BILL_SUNDRY_PASSTHROUGH';
+        C74GiftContext=$null;C86LcContext=$null;C143Context=$null;C156Context=$plan}
 }
 
 
@@ -1894,7 +1751,8 @@ function Resolve-C158SaleIncomeFromFiscalRows {
 }
 
 function Get-C156MasterDrivenContext {
-    param($Data,[string]$InstanceId,[string]$CompanyCode,[bool]$OfflineSyncSale=$false)
+    param($Data,[string]$InstanceId,[string]$CompanyCode,[bool]$OfflineSyncSale=$false,
+        [switch]$NativeReadbackOnly)
     if(-not (Test-C192ConfiguredCompanySundryMode -InstanceId $InstanceId -CompanyCode $CompanyCode)){return $null}
     if([int]$Data.vchType -ne 9 -or @($Data.billSundries|Where-Object{$null -ne $_}).Count -eq 0){return $null}
     # The rest are voucher-shape/integrity limits; none are Bill Sundry
@@ -1911,10 +1769,20 @@ function Get-C156MasterDrivenContext {
         throw 'C192 split/adjusted references require a separate native model.'
     }
     foreach($it in @($Data.items|Where-Object{$null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.itemName)})){
-        if([decimal]$it.discVal -ne 0 -or [bool]$it.enteredInAltUnit -or
+        # C246: Alternate-unit metadata is NOT a native-posting permission.
+        # Only the already-saved-voucher readback may reconstruct the plan with
+        # alternate-unit fields; C154 must still validate each item qty*price
+        # and amount, and C155 must match native Tran2 item codes/qty/amount,
+        # all sundries, signed accounts, Tran1 and Tran3. Item discounts remain
+        # unsupported by this calculation model and fail closed.
+        if([decimal]$it.discVal -ne 0){
+            throw 'C192 item discount needs an explicit native calculation model.'
+        }
+        if(-not $NativeReadbackOnly -and (
+           [bool]$it.enteredInAltUnit -or
            (([string]$it.conFactor).Trim() -notin @('','1','1.0','1.00')) -or
-           (([string]$it.altQtyConFactor).Trim() -notin @('','1','1.0','1.00'))){
-            throw 'C192 item discount/alternative unit conversion needs an explicit native calculation model.'
+           (([string]$it.altQtyConFactor).Trim() -notin @('','1','1.0','1.00')))){
+            throw 'C192 alternative unit conversion needs an explicit native calculation model before optional projection.'
         }
     }
     $rows=@(Get-C156TrustedFiscalMasterRows -Data $Data -InstanceId $InstanceId -CompanyCode $CompanyCode)

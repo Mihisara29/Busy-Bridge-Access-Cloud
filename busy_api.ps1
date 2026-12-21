@@ -9,11 +9,12 @@
 
 param(
     [int]$Port = 8081,
-    [ValidateSet("Main", "Reports")]
+    [ValidateSet("Main", "Reports", "Offline")]
     [string]$ServiceMode = "Main"
 )
 # BUSYWEB_REPORT_PORT_SPLIT_V1
 $script:BusyBridgeServiceMode = $ServiceMode
+if (($ServiceMode -eq "Offline") -ne ($Port -eq 8086)) { throw "Port 8086 requires Offline service mode." }
 
 # C58 TEST-PILOT STARTUP: enable the existing C27 gate when MAIN starts.
 # C27 STILL restricts writes to an authenticated admin in instance_2 / Comp0005,
@@ -235,6 +236,7 @@ Write-Host "  Loaded: whatsapp_jobs.ps1" -ForegroundColor Gray
 Write-Host "  Loaded: sales_commission_partial_v1_3.ps1" -ForegroundColor Gray
 Write-Host "  Loaded: sales_commission.ps1" -ForegroundColor Gray
 
+. (Load-Module "offline_service_c258.ps1")
 . (Load-Module "routes.ps1")
 Write-Host "  Loaded: routes.ps1" -ForegroundColor Gray
 
@@ -433,7 +435,7 @@ else {
 
 
 } else {
-    Write-Host "  [REPORTS 8085] Skipping approval migrations and Web Push startup." -ForegroundColor DarkCyan
+    Write-Host "  [$ServiceMode $Port] Skipping approval migrations and Web Push startup." -ForegroundColor DarkCyan
 }
 
 # ============================================================

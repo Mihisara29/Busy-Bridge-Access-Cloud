@@ -1,6 +1,6 @@
 ﻿# BusyWeb local full-backend launcher (Windows PowerShell 5.1, 64-bit Windows)
 # Install at C:\Busy-Bridge-Access-Cloud\Start-BusyWeb-Local.ps1
-# Components: Main 8081, Reports 8085, Executive (core/insights, heavy OFF),
+# Components: Main 8081, Reports 8085, Offline 8086, Executive (core/insights, heavy OFF),
 # WhatsApp (with pending-job safeguard), dedicated Exposure, snapshot scheduler.
 # Optionally start Vite frontend with -IncludeFrontend.
 # This is an interactive local launcher, NOT a Windows VPS service installer.
@@ -13,6 +13,90 @@ param(
     [switch]$ProcessPendingWhatsAppJobs,
     [switch]$CheckOnly
 )
+
+# C236-UNIFIED-MAIN-GUARD-BEGIN
+# Main is guaranteed to use the existing C230R child runner before the
+# original launcher continues with Reports, Executive, WhatsApp and Exposure.
+# This guard changes no company, BUSY database, voucher or browser record.
+$C236ErrorActionPreference = $ErrorActionPreference
+$ErrorActionPreference = 'Stop'
+if (-not $CheckOnly) {
+    $C236Root = if ([string]::IsNullOrWhiteSpace([string]$BackendRoot)) {
+        [string]$PSScriptRoot
+    } else {
+        [string]$BackendRoot
+    }
+    if (-not (Test-Path -LiteralPath $C236Root -PathType Container)) {
+        throw "C236: Backend folder missing: $C236Root"
+    }
+    $C236Root = (Resolve-Path -LiteralPath $C236Root).ProviderPath
+    $C236Runner = Join-Path $C236Root 'scripts\busyweb-startup\BusyWeb-Process.ps1'
+    $C236Ps32 = Join-Path $env:WINDIR 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
+    foreach ($C236RequiredFile in @($C236Runner,$C236Ps32)) {
+        if (-not (Test-Path -LiteralPath $C236RequiredFile -PathType Leaf)) {
+            throw "C236: Required component is missing: $C236RequiredFile"
+        }
+    }
+    $C236RunnerSource = [System.IO.File]::ReadAllText($C236Runner)
+    foreach ($C236Token in @('BUSYWEB_C226_NATIVE_POSTING','BUSYWEB_C227_AUTO_DOC_SYNC','[C230-MAIN]')) {
+        if (-not $C236RunnerSource.Contains($C236Token)) {
+            throw "C236: Main runner lacks C230 automatic posting setting: $C236Token"
+        }
+    }
+    $C236PowerShellHosts = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction Stop)
+    $C236MainHosts = @($C236PowerShellHosts | Where-Object {
+        $C236Cmd = [string]$_.CommandLine
+        $C236Cmd -match 'BusyWeb-Process\.ps1' -and
+        $C236Cmd -match '(?i)-Component\s+"?Main\b' -and
+        $C236Cmd -match [regex]::Escape($C236Root)
+    })
+    if ($C236MainHosts.Count -gt 1) {
+        throw 'C236: Multiple Main component runners detected. Inspect processes; no duplicate startup attempted.'
+    }
+    $C236Healthy = $false
+    try {
+        $C236Health = Invoke-RestMethod -Uri 'http://127.0.0.1:8081/health' -TimeoutSec 3 -ErrorAction Stop
+        $C236Healthy = ($C236Health.success -eq $true -and
+            [string]$C236Health.serverId -eq 'busy-server-native-unified')
+    } catch { $C236Healthy = $false }
+    if ($C236Healthy) {
+        if ($C236MainHosts.Count -ne 1) {
+            throw 'C236: Main 8081 is healthy but is not owned by the C230-enabled BusyWeb-Process.ps1 runner. Stop ONLY that Main window with Ctrl+C, then rerun the one-command startup.'
+        }
+        Write-Host '[C236-STARTUP] Main 8081 healthy under C230 runner; keeping it.' -ForegroundColor Green
+    } else {
+        if ($C236MainHosts.Count -gt 0) {
+            throw 'C236: Main component process exists but its API is not healthy. Inspect its window; no duplicate started.'
+        }
+        $C236Listeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -eq 8081 })
+        if ($C236Listeners.Count -gt 0) {
+            throw 'C236: Port 8081 has a listener but not a healthy BUSY API. Inspect that owner; no duplicate started.'
+        }
+        $C236Args = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Component Main -BackendRoot "{1}"' -f $C236Runner,$C236Root
+        $C236Started = Start-Process -FilePath $C236Ps32 -ArgumentList $C236Args -WorkingDirectory $C236Root -PassThru -ErrorAction Stop
+        Write-Host ("[C236-STARTUP] Started C230-enabled Main runner PID={0}" -f $C236Started.Id) -ForegroundColor Green
+        for ($C236Iteration=0; $C236Iteration -lt 24; $C236Iteration++) {
+            $C236Healthy = $false
+            try {
+                $C236Health = Invoke-RestMethod -Uri 'http://127.0.0.1:8081/health' -TimeoutSec 3 -ErrorAction Stop
+                $C236Healthy = ($C236Health.success -eq $true -and
+                    [string]$C236Health.serverId -eq 'busy-server-native-unified')
+            } catch { $C236Healthy = $false }
+            if ($C236Healthy) { break }
+            if ($C236Started.HasExited) {
+                throw 'C236: Main runner stopped before reporting healthy. Inspect its console.'
+            }
+            Start-Sleep -Seconds 1
+        }
+        if (-not $C236Healthy) {
+            throw 'C236: Main 8081 did not become healthy. Inspect the Main window; no extra Main will be started.'
+        }
+        Write-Host '[C236-STARTUP] Main 8081 is healthy. Continuing original full backend startup.' -ForegroundColor Green
+    }
+}
+$ErrorActionPreference = $C236ErrorActionPreference
+# C236-UNIFIED-MAIN-GUARD-END
+
 # C193: No company-specific experimental flags are set by this launcher.
 # The generic Sales Bill Sundry route resolves companies from instances.json.
 # Legacy PDC/admin policies remain independently scoped by their own modules.
@@ -37,7 +121,9 @@ function Test-Listener([int]$Port) {
 function Test-ApiHealthy([int]$Port) {
     try {
         $h = Invoke-RestMethod -Uri ("http://127.0.0.1:$Port/health") -TimeoutSec 4 -ErrorAction Stop
-        return ($h.success -eq $true -and [string]$h.serverId -eq 'busy-server-native-unified')
+        $expected = switch ($Port) { 8081 {'Main'} 8085 {'Reports'} 8086 {'Offline'} }
+        return ($h.success -eq $true -and [string]$h.serverId -eq 'busy-server-native-unified' -and
+            [string]$h.serviceMode -eq $expected -and [string]$h.offlineProtocol -eq 'C258_OFFLINE_V1')
     } catch { return $false }
 }
 function Test-FileLockHeld([string]$Path) {
@@ -262,7 +348,7 @@ function New-StatusRow([string]$Name,[string]$Port,[string]$State,[string]$Proce
 }
 function Get-BackendStatusRows([string]$Root,[bool]$AutomationEnabled,[bool]$WantFrontend,[bool]$WhatsAppSkipped) {
     $rows = New-Object System.Collections.ArrayList
-    foreach ($entry in @(@('Main API',8081),@('Reports API',8085))) {
+    foreach ($entry in @(@('Main API',8081),@('Reports API',8085),@('Offline API',8086))) {
         $label = [string]$entry[0]
         $port = [int]$entry[1]
         $ids = @(Get-ListenerIds $port)
@@ -416,13 +502,14 @@ if ($automationOn) {
 }
 
 # Ports must be either free or owned by a healthy BusyWeb API.
-foreach ($port in @(8081,8085)) {
+foreach ($port in @(8081,8085,8086)) {
     if (Test-Listener $port) {
         if (-not (Test-ApiHealthy $port)) { throw "Port $port is occupied by a listener that does not return a valid BUSY health response. No additional processes started." }
         Write-Step "API $port already healthy; skipped." 'Green'
     }
     elseif (-not $CheckOnly) {
-        $component = if ($port -eq 8081) { 'Main' } else { 'Reports' }
+        $component = switch ($port) { 8081 {'Main'} 8085 {'Reports'} 8086 {'Offline'} }
+        if (Test-ComponentPresent $component) { Write-Step "$component process already exists; waiting for readiness." 'Yellow'; continue }
         Start-BaseComponent $component $runner $ps32 $BackendRoot $FrontendRoot ''
     }
     else { Write-Step "API $port not running." 'Yellow' }
@@ -430,7 +517,7 @@ foreach ($port in @(8081,8085)) {
 
 if (-not $CheckOnly) {
     # Wait for API readiness before starting workers. Don't restart or stop them on failure.
-    foreach ($port in @(8081,8085)) {
+    foreach ($port in @(8081,8085,8086)) {
         $healthy = $false
         for ($n=0;$n -lt 20;$n++) {
             if (Test-ApiHealthy $port) { $healthy = $true; break }
